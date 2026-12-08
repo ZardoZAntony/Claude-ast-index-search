@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, Weak};
 
 use anyhow::{anyhow, bail, Result};
 use colored::Colorize;
@@ -1385,10 +1386,6 @@ pub fn cmd_typed_callers(root: &Path, spec: &str, limit: usize, format: &str) ->
         bail!("{}", not_defined(&conn, "type ", &type_part));
     }
     let spellings = Arc::new(class_spellings(&conn)?);
-    // Calls a line alone leaves untyped go to workers reading the syntax tree while the scan goes
-    // on; they connect while the types are gathered.
-    let (sender, untyped_files) = mpsc::channel::<Untyped>();
-    let workers = spawn_tree_workers(root, &method, &spellings, untyped_files);
     let types = with_subtypes(&conn, &roots)?;
     let types_lower: HashSet<String> = types.iter().map(|t| t.to_ascii_lowercase()).collect();
 
@@ -1464,12 +1461,21 @@ pub fn cmd_typed_callers(root: &Path, spec: &str, limit: usize, format: &str) ->
     let mut via_supertype = Vec::new();
     let mut unresolved = Vec::new();
     let mut excluded = Vec::new();
-    let mut place = |site: CallSite| match site.receiver.as_deref().map(str::to_ascii_lowercase) {
-        Some(t) if types_lower.contains(&t) => calls.push(site),
-        Some(t) if supers_lower.contains(&t) => via_supertype.push(site),
-        Some(_) => excluded.push(site),
-        None => unresolved.push(site),
+    // A receiver type resting on a guess (`get(Foo::class)`) may count a call, never rule it out.
+    let mut place = |mut site: CallSite, guessed: bool| {
+        match site.receiver.as_deref().map(str::to_ascii_lowercase) {
+            Some(t) if types_lower.contains(&t) => calls.push(site),
+            Some(t) if supers_lower.contains(&t) => via_supertype.push(site),
+            Some(_) if !guessed => excluded.push(site),
+            _ => {
+                site.receiver = None;
+                unresolved.push(site);
+            }
+        }
     };
+    // Calls a line alone leaves untyped go to workers reading the syntax tree while the scan goes
+    // on, started with the first file having any.
+    let mut tree: Option<TreeTyping> = None;
     for (file_id, path, root_path) in files {
         let (shown, abs) = locate(root, root_path.as_deref().unwrap_or(""), &path);
         let Some(content) = read_lossy(&abs) else {
@@ -1499,30 +1505,22 @@ pub fn cmd_typed_callers(root: &Path, spec: &str, limit: usize, format: &str) ->
                     context: truncate(line, 110),
                 };
                 if site.receiver.is_some() {
-                    place(site);
+                    place(site, false);
                 } else {
                     untyped.push((site, name.start()));
                 }
             }
         }
-        // Fails only when every worker has stopped on an error, which the join reports.
-        if !untyped.is_empty() && sender.send(Untyped { sites: untyped, content }).is_err() {
-            break;
+        if !untyped.is_empty() {
+            let tree = tree.get_or_insert_with(|| TreeTyping::start(root, &method, &spellings));
+            if !tree.send(Untyped { sites: untyped, content }) {
+                break;
+            }
         }
     }
-    drop(sender);
-    let mut tree_typed = Vec::new();
-    for worker in workers {
-        tree_typed.extend(
-            worker
-                .join()
-                .map_err(|_| anyhow!("a worker typing call receivers panicked"))??,
-        );
-    }
-    for (file, types) in tree_typed {
-        for ((mut site, _), receiver) in file.sites.into_iter().zip(types) {
-            site.receiver = receiver;
-            place(site);
+    if let Some(tree) = tree {
+        for typed in tree.finish()? {
+            place(typed.site, typed.guessed);
         }
     }
     let sort = |v: &mut Vec<CallSite>| v.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -1618,36 +1616,95 @@ struct Untyped {
     sites: Vec<(CallSite, usize)>,
 }
 
+/// A call typed from the syntax tree, and whether its type rests on a guess.
+struct TreeTyped {
+    site: CallSite,
+    guessed: bool,
+}
+
 /// Beyond this, workers mostly repeat each other's class loads.
 const MAX_WORKERS: usize = 8;
 
-type TreeTyped = Vec<(Untyped, Vec<Option<String>>)>;
+/// Files read ahead of the workers; beyond them the scan waits rather than holding every file.
+const QUEUED_FILES: usize = 64;
 
 /// Workers giving each untyped call the receiver type the syntax tree states — chains over
-/// several lines, inherited properties, `get(Foo::class)` — for files sent to `files` until the
-/// sender is dropped. Each has its own connection and class cache; the spellings are shared.
-fn spawn_tree_workers(
-    root: &Path,
-    method: &str,
-    spellings: &Arc<Spellings>,
-    files: mpsc::Receiver<Untyped>,
-) -> Vec<std::thread::JoinHandle<Result<TreeTyped>>> {
-    let files = Arc::new(Mutex::new(files));
-    (0..super::num_cpus().min(MAX_WORKERS))
-        .map(|_| {
-            let (root, method) = (root.to_path_buf(), method.to_string());
-            let (spellings, files) = (spellings.clone(), files.clone());
-            std::thread::spawn(move || tree_receiver_types(&root, &method, &files, spellings))
-        })
-        .collect()
+/// several lines, inherited properties, `get(Foo::class)`. One starts with the first file; another
+/// joins whenever more files wait than workers read them, so a few files cost one thread. Each
+/// has its own connection (a connection serves one thread) and class cache; the spellings are
+/// shared.
+struct TreeTyping {
+    sender: mpsc::SyncSender<Untyped>,
+    /// Held by the workers alone: when all have stopped on an error, sending fails rather than
+    /// waiting for a reader.
+    files: Weak<Mutex<mpsc::Receiver<Untyped>>>,
+    /// Files sent and not yet taken by a worker.
+    waiting: Arc<AtomicUsize>,
+    workers: Vec<std::thread::JoinHandle<Result<Vec<TreeTyped>>>>,
+    max_workers: usize,
+    root: PathBuf,
+    method: String,
+    spellings: Arc<Spellings>,
+}
+
+impl TreeTyping {
+    fn start(root: &Path, method: &str, spellings: &Arc<Spellings>) -> Self {
+        let (sender, files) = mpsc::sync_channel::<Untyped>(QUEUED_FILES);
+        let files = Arc::new(Mutex::new(files));
+        let mut tree = TreeTyping {
+            sender,
+            files: Arc::downgrade(&files),
+            waiting: Arc::new(AtomicUsize::new(0)),
+            workers: Vec::new(),
+            max_workers: super::num_cpus().min(MAX_WORKERS),
+            root: root.to_path_buf(),
+            method: method.to_string(),
+            spellings: spellings.clone(),
+        };
+        tree.add_worker(files);
+        tree
+    }
+
+    fn add_worker(&mut self, files: Arc<Mutex<mpsc::Receiver<Untyped>>>) {
+        let (root, method) = (self.root.clone(), self.method.clone());
+        let (spellings, waiting) = (self.spellings.clone(), self.waiting.clone());
+        self.workers.push(std::thread::spawn(move || {
+            tree_receiver_types(&root, &method, &files, &waiting, spellings)
+        }));
+    }
+
+    /// False when every worker has stopped on an error, which `finish` reports.
+    fn send(&mut self, file: Untyped) -> bool {
+        let waiting = self.waiting.fetch_add(1, Ordering::Relaxed) + 1;
+        if waiting > self.workers.len() && self.workers.len() < self.max_workers {
+            if let Some(files) = self.files.upgrade() {
+                self.add_worker(files);
+            }
+        }
+        self.sender.send(file).is_ok()
+    }
+
+    fn finish(self) -> Result<Vec<TreeTyped>> {
+        drop(self.sender);
+        let mut typed = Vec::new();
+        for worker in self.workers {
+            typed.extend(
+                worker
+                    .join()
+                    .map_err(|_| anyhow!("a worker typing call receivers panicked"))??,
+            );
+        }
+        Ok(typed)
+    }
 }
 
 fn tree_receiver_types(
     root: &Path,
     method: &str,
     files: &Mutex<mpsc::Receiver<Untyped>>,
+    waiting: &AtomicUsize,
     spellings: Arc<Spellings>,
-) -> Result<TreeTyped> {
+) -> Result<Vec<TreeTyped>> {
     let conn = db::open_db_leased(root)?;
     let classes = IndexClasses::new(&conn, root).with_spellings(spellings);
     let mut done = Vec::new();
@@ -1655,19 +1712,17 @@ fn tree_receiver_types(
     // through the body and make the workers take turns.
     let next = || files.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
     while let Some(file) = next() {
+        waiting.fetch_sub(1, Ordering::Relaxed);
         let at: Vec<usize> = file.sites.iter().map(|(site, _)| site.line as usize).collect();
         let typed = php_calls::calls_named(&file.content, method, &at, &classes)?;
-        let types = file
-            .sites
-            .iter()
-            .map(|(site, column)| {
-                typed
-                    .iter()
-                    .find(|t| t.name_line == site.line as usize && t.name_column == *column)
-                    .and_then(|t| t.receiver_type.clone())
-            })
-            .collect();
-        done.push((file, types));
+        for (mut site, column) in file.sites {
+            let found = typed
+                .iter()
+                .find(|t| t.name_line == site.line as usize && t.name_column == column);
+            site.receiver = found.and_then(|t| t.receiver_type.clone());
+            let guessed = found.is_some_and(|t| t.guessed);
+            done.push(TreeTyped { site, guessed });
+        }
     }
     Ok(done)
 }

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 
-use super::php::{class_spellings, definitions_by_spelling, read_lossy, DefRow, Spellings};
+use super::php::{
+    class_spellings, definitions, definitions_by_spelling, read_lossy, DefRow, Spellings,
+};
 use crate::parsers::php_ast::{self, Names};
 use crate::parsers::php_calls::Classes;
 use crate::parsers::php_eval::{Constants, Evaluator, Val};
@@ -46,15 +48,22 @@ impl<'a> IndexClasses<'a> {
         self
     }
 
-    fn spellings(&self) -> Arc<Spellings> {
-        self.spellings
-            .get_or_init(|| Arc::new(class_spellings(self.conn).unwrap_or_default()))
-            .clone()
+    fn spellings(&self) -> Option<Arc<Spellings>> {
+        if let Some(spellings) = self.spellings.get() {
+            return Some(spellings.clone());
+        }
+        let spellings = Arc::new(class_spellings(self.conn).ok()?);
+        Some(self.spellings.get_or_init(|| spellings).clone())
     }
 
-    /// Declarations of class-like `fqn` in any letter case, ordered by path.
+    /// Declarations of class-like `fqn` in any letter case, ordered by path. Spellings that could
+    /// not be read are not taken for none: the lookup then ignores case in SQLite instead.
     fn definitions(&self, fqn: &str) -> Vec<DefRow> {
-        definitions_by_spelling(self.conn, self.root, &self.spellings(), fqn).unwrap_or_default()
+        match self.spellings() {
+            Some(spellings) => definitions_by_spelling(self.conn, self.root, &spellings, fqn),
+            None => definitions(self.conn, self.root, fqn),
+        }
+        .unwrap_or_default()
     }
 
     /// Path (for output) and content of the file declaring `fqn`.

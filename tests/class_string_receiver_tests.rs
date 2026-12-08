@@ -171,8 +171,9 @@ fn callers_count_calls_on_a_class_string_result_as_calls_on_the_class() {
             "src/Packet.php:17",
         ]
     );
-    assert_eq!(at("excluded"), vec!["src/Packet.php:18"], "SyncProfile::execute");
-    assert!(at("unresolved").is_empty(), "{v:#}");
+    assert!(at("excluded").is_empty(), "a guess rules out no call: {v:#}");
+    assert_eq!(at("unresolved"), vec!["src/Packet.php:18"], "guessed SyncProfile");
+    assert!(v["unresolved"][0]["receiver"].is_null());
     let wrapped = &v["calls"][0];
     assert_eq!(wrapped["receiver"], "App\\UseCase\\EnsureGuid");
     assert_eq!(wrapped["context"], "->execute(1);");

@@ -428,7 +428,8 @@ static DOC_RETURN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"@(?:phpstan-|psalm-)?return\s+([^\s*]+)").expect("valid regex")
 });
 static DOC_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"@(?:phpstan-|psalm-)?template\s+(\w+)").expect("valid regex")
+    Regex::new(r"@(?:phpstan-|psalm-)?template(?:-covariant|-contravariant)?\s+(\w+)")
+        .expect("valid regex")
 });
 static DOC_PARAM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"@(?:phpstan-|psalm-)?param\s+([^\s*]+)\s+(?:\.\.\.)?\$(\w+)").expect("valid regex")

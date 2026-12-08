@@ -56,7 +56,9 @@ Method names are matched case-insensitively (`GetList` called as `getList`).
   `Foo::`); a call the line alone leaves untyped is read from the syntax tree as `callees`
   reads it (chains over several lines, inherited properties, declared return types,
   `get(Foo::class)->method()`). A variable reassigned or bound by `foreach` on the way is
-  reported as not inferred rather than guessed. Output: declarations (including anonymous classes), calls on
+  reported as not inferred rather than guessed. A receiver resting on a `get(Foo::class)` guess,
+  there or earlier along the chain, counts a call on the type, but a call guessed to be on
+  another class stays among the not inferred, never excluded. Output: declarations (including anonymous classes), calls on
   the type or its subtypes, calls typed as a supertype that declares the method (these may
   dispatch to the type at run time), calls whose receiver could not be inferred (check these
   by hand), and same-named methods of unrelated types (excluded).
@@ -73,6 +75,9 @@ Method names are matched case-insensitively (`GetList` called as `getList`).
   where the method is declared (`declared_in` when inherited — a trait method is read with
   `$this` as the class using the trait, `declared_at`), class constants
   and enum cases passed as arguments (`constants`), `Foo::class` arguments (`classes`). An
+  override leaving the return type open (`{@inheritdoc}`) returns what the method it overrides
+  declares. A variable bound to different types in branches that have ended (`if`/`else`, a
+  loop, `catch`) is unknown; `= null` in one of them does not count against the others. An
   abstract or interface method lists its `implementations`; `--implementations` expands them
   too. `--depth N` (default 2) sets the levels; `--stop <Class|Class::method|Ns\>` keeps a
   branch closed (repeatable); a method met again is marked `expanded_above`. A receiver whose
