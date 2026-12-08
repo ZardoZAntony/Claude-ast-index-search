@@ -615,18 +615,11 @@ where
         crate::indexer::find_arc_root(root)
     };
 
-    let scope = ConfigScope::load(root);
-    let roots = scope.walk_roots(roots);
-    let Some((first, rest)) = roots.split_first() else {
+    let scope = ConfigScope::load(root, roots);
+    let Some((first, rest)) = scope.walk_roots.split_first() else {
         return Ok(());
     };
     let hidden = crate::indexer::HiddenPolicy::for_root(root);
-    // external directories are indexed for their definitions only; grep leaves them out unless --external
-    let external: Vec<PathBuf> = if crate::db::external_hidden() {
-        crate::indexer::external_dirs(root).iter().map(|d| root.join(d)).collect()
-    } else {
-        Vec::new()
-    };
     let mut wb = WalkBuilder::new(first);
     for extra in rest {
         wb.add(extra);
@@ -635,10 +628,7 @@ where
         .git_ignore(use_git)
         .git_exclude(use_git)
         .filter_entry(move |entry| {
-            hidden.allows(entry)
-                && !crate::indexer::is_excluded_dir(entry)
-                && !scope.excludes(entry)
-                && !external.iter().any(|dir| entry.path().starts_with(dir))
+            hidden.allows(entry) && !crate::indexer::is_excluded_dir(entry) && scope.allows(entry)
         })
         .threads(num_cpus());
     if let Some(ref arc) = arc_root {
@@ -1174,21 +1164,28 @@ where
     })
 }
 
-/// The part of `.ast-index.yaml` that narrows what the indexer walks in the
-/// primary root: the `include` allow-list and the `exclude` patterns. Grep-based
-/// commands apply it too, so a directory left out of the index is not read by
-/// `search` and friends either.
+/// What `.ast-index.yaml` lets the indexer walk, for the grep-based commands to read the same files:
+/// the primary root narrowed to its `include` directories; `exclude` matched from the project root,
+/// as `update` matches it, and from each extra root, as `rebuild` indexes those; `external:`
+/// directories left out unless `--external`, and then read whatever `exclude` says, as the indexer
+/// walks them on their own.
 struct ConfigScope {
-    root: PathBuf,
-    include: Option<Vec<PathBuf>>,
-    exclude: Option<ignore::gitignore::Gitignore>,
+    walk_roots: Vec<PathBuf>,
+    /// The root each matcher is anchored at, longest match wins.
+    exclude: Vec<(PathBuf, ignore::gitignore::Gitignore)>,
+    external: Vec<PathBuf>,
+    show_external: bool,
+    /// Excluded directories holding a shown external one: walked through to reach it, and nothing
+    /// else in them is read.
+    pass_through: Vec<PathBuf>,
 }
 
 impl ConfigScope {
-    fn load(root: &Path) -> Self {
+    /// `roots`: the directories the command walks, the primary root among them.
+    fn load(root: &Path, roots: &[PathBuf]) -> Self {
         let config = crate::indexer::load_config_quiet(root).unwrap_or_default();
         // A listed directory that does not exist is skipped, as the indexer does.
-        let include = config
+        let include: Option<Vec<PathBuf>> = config
             .include
             .filter(|dirs| !dirs.is_empty())
             .map(|dirs| {
@@ -1197,57 +1194,96 @@ impl ConfigScope {
                     .filter(|dir| dir.is_dir())
                     .collect()
             });
-        let exclude = config
-            .exclude
-            .filter(|patterns| !patterns.is_empty())
-            .and_then(|patterns| {
-                let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+        let mut walk_roots: Vec<PathBuf> = Vec::new();
+        for walked in roots {
+            let starts: Vec<PathBuf> = match &include {
+                Some(dirs) if walked == root => dirs.clone(),
+                _ => vec![walked.clone()],
+            };
+            for start in starts {
+                if !walk_roots.contains(&start) {
+                    walk_roots.push(start);
+                }
+            }
+        }
+        let patterns = config.exclude.unwrap_or_default();
+        let mut exclude = Vec::new();
+        if !patterns.is_empty() {
+            let anchors = std::iter::once(root.to_path_buf())
+                .chain(walk_roots.iter().filter(|dir| !dir.starts_with(root)).cloned());
+            for anchor in anchors {
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(&anchor);
                 for pattern in &patterns {
                     builder.add_line(None, pattern).ok();
                 }
-                builder.build().ok()
-            });
-        Self {
-            root: root.to_path_buf(),
-            include,
-            exclude,
-        }
-    }
-
-    /// `roots` with the primary root replaced by its `include` directories.
-    /// Extra roots are attached explicitly and are walked whole.
-    fn walk_roots(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for root in roots {
-            match &self.include {
-                Some(dirs) if *root == self.root => {
-                    for dir in dirs {
-                        if !out.contains(dir) {
-                            out.push(dir.clone());
-                        }
-                    }
+                if let Ok(matcher) = builder.build() {
+                    exclude.push((anchor, matcher));
                 }
-                _ => {
-                    if !out.contains(root) {
-                        out.push(root.clone());
+            }
+        }
+        // Only plain components, so that entry paths compare to these byte by byte.
+        let external: Vec<PathBuf> = crate::indexer::external_dirs(root)
+            .iter()
+            .map(|dir| {
+                let plain = Path::new(dir)
+                    .components()
+                    .filter(|part| matches!(part, std::path::Component::Normal(_)));
+                root.join(plain.collect::<PathBuf>())
+            })
+            .collect();
+        let show_external = !crate::db::external_hidden();
+        let mut pass_through: Vec<PathBuf> = Vec::new();
+        if let Some((_, matcher)) = exclude.iter().find(|(anchor, _)| anchor == root) {
+            for dir in external.iter().filter(|_| show_external) {
+                for parent in dir.ancestors().skip(1).take_while(|parent| *parent != root) {
+                    let excluded = matcher.matched(parent, true).is_ignore();
+                    if excluded && !pass_through.iter().any(|known| known == parent) {
+                        pass_through.push(parent.to_path_buf());
                     }
                 }
             }
         }
-        out
+        Self {
+            walk_roots,
+            exclude,
+            external,
+            show_external,
+            pass_through,
+        }
     }
 
-    fn excludes(&self, entry: &ignore::DirEntry) -> bool {
-        let Some(matcher) = &self.exclude else {
-            return false;
-        };
+    fn allows(&self, entry: &ignore::DirEntry) -> bool {
         let path = entry.path();
-        if !path.starts_with(&self.root) {
-            return false;
-        }
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-        matcher.matched(path, is_dir).is_ignore()
+        if !self.show_external {
+            return !self.external.iter().any(|dir| is_within(path, dir)) && !self.excluded(path, is_dir);
+        }
+        // Shown external directories are looked up only for what `exclude` cuts off: the lookup
+        // costs a comparison per external directory, and most entries are not excluded.
+        if self.pass_through.iter().any(|dir| is_within(path, dir)) || self.excluded(path, is_dir) {
+            return self
+                .external
+                .iter()
+                .any(|dir| is_within(path, dir) || (is_dir && is_within(dir, path)));
+        }
+        true
     }
+
+    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
+        self.exclude
+            .iter()
+            .filter(|(anchor, _)| is_within(path, anchor))
+            .max_by_key(|(anchor, _)| anchor.as_os_str().len())
+            .is_some_and(|(_, matcher)| matcher.matched(path, is_dir).is_ignore())
+    }
+}
+
+/// Whether `path` is `dir` or lies under it. The walk joins entry names onto the roots these
+/// directories are joined onto, so comparing bytes is enough; `Path::starts_with` compares component
+/// by component, which shows on every entry of a large tree.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let (path, dir) = (path.as_os_str().as_encoded_bytes(), dir.as_os_str().as_encoded_bytes());
+    path.starts_with(dir) && path.get(dir.len()).is_none_or(|&byte| std::path::is_separator(byte as char))
 }
 
 /// Parallel walker over the primary root with the ignore rules the indexer
@@ -1262,18 +1298,11 @@ fn project_walker(root: &Path) -> Result<Option<ignore::WalkParallel>> {
         crate::indexer::find_arc_root(root)
     };
 
-    let scope = ConfigScope::load(root);
-    let roots = scope.walk_roots(std::slice::from_ref(&root.to_path_buf()));
-    let Some((first, rest)) = roots.split_first() else {
+    let scope = ConfigScope::load(root, std::slice::from_ref(&root.to_path_buf()));
+    let Some((first, rest)) = scope.walk_roots.split_first() else {
         return Ok(None);
     };
     let hidden = crate::indexer::HiddenPolicy::for_root(root);
-    // external directories are indexed for their definitions only; grep leaves them out unless --external
-    let external: Vec<PathBuf> = if crate::db::external_hidden() {
-        crate::indexer::external_dirs(root).iter().map(|d| root.join(d)).collect()
-    } else {
-        Vec::new()
-    };
     let mut wb = WalkBuilder::new(first);
     for extra in rest {
         wb.add(extra);
@@ -1282,10 +1311,7 @@ fn project_walker(root: &Path) -> Result<Option<ignore::WalkParallel>> {
         .git_ignore(use_git)
         .git_exclude(use_git)
         .filter_entry(move |entry| {
-            hidden.allows(entry)
-                && !crate::indexer::is_excluded_dir(entry)
-                && !scope.excludes(entry)
-                && !external.iter().any(|dir| entry.path().starts_with(dir))
+            hidden.allows(entry) && !crate::indexer::is_excluded_dir(entry) && scope.allows(entry)
         })
         .threads(num_cpus());
     if let Some(ref arc) = arc_root {
@@ -1297,4 +1323,19 @@ fn project_walker(root: &Path) -> Result<Option<ignore::WalkParallel>> {
         }
     }
     Ok(Some(wb.build_parallel()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_within_stops_at_component_boundaries() {
+        let dir = Path::new("/p/vendor/framework/lib");
+        assert!(is_within(Path::new("/p/vendor/framework/lib"), dir));
+        assert!(is_within(Path::new("/p/vendor/framework/lib/Core.php"), dir));
+        assert!(!is_within(Path::new("/p/vendor/framework/library"), dir));
+        assert!(!is_within(Path::new("/p/vendor/framework"), dir));
+        assert!(is_within(dir, Path::new("/p/vendor")));
+    }
 }

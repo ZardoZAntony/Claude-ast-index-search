@@ -72,3 +72,50 @@ fn search_content_matches_skip_excluded_files() {
     assert!(!out.contains("orm_annotation.php"), "excluded file was read: {out}");
     assert!(!out.contains("core/lib"), "external directory was read: {out}");
 }
+
+#[test]
+fn under_external_an_excluded_directory_is_walked_only_on_the_way_to_its_external_part() {
+    let tmp = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(root, ".ast-index.yaml", "exclude:\n  - vendor/\nexternal:\n  - vendor/framework/lib\n");
+    write(root, "local/Own.php", "<?php\n// TODO: own probe\n");
+    write(root, "vendor/framework/lib/Core.php", "<?php\n// TODO: framework probe\n");
+    write(root, "vendor/framework/tests/CoreTest.php", "<?php\n// TODO: framework tests probe\n");
+    write(root, "vendor/other/Lib.php", "<?php\n// TODO: other probe\n");
+    write(root, "vendor/autoload.php", "<?php\n// TODO: autoload probe\n");
+    assert!(run(root, cache.path(), &["rebuild"]).status.success());
+
+    let out = stdout(&run(root, cache.path(), &["todo"]));
+    assert!(out.contains("own probe"), "{out}");
+    assert!(!out.contains("framework probe"), "external directory was read: {out}");
+
+    let external = stdout(&run(root, cache.path(), &["--external", "todo"]));
+    assert!(external.contains("own probe"), "{external}");
+    assert!(external.contains("framework probe"), "exclude hid the external directory: {external}");
+    for excluded in ["framework tests probe", "other probe", "autoload probe"] {
+        assert!(!external.contains(excluded), "{excluded}: {external}");
+    }
+}
+
+#[test]
+fn exclude_applies_to_attached_subtrees_as_rebuild_does() {
+    let tmp = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let main = tmp.path().join("main");
+    let util = tmp.path().join("util");
+    fs::create_dir_all(main.join(".git")).unwrap();
+    write(&main, ".ast-index.yaml", "exclude:\n  - orm_annotation.php\n  - vendor/\n");
+    write(&main, "Own.php", "<?php\n$own = 'SubtreeProbe';\n");
+    write(&util, "lib/U.php", "<?php\n$kept = 'SubtreeProbe';\n");
+    write(&util, "lib/orm_annotation.php", "<?php\n$annotation = 'SubtreeProbe';\n");
+    write(&util, "lib/vendor/V.php", "<?php\n$vendored = 'SubtreeProbe';\n");
+    assert!(run(&main, cache.path(), &["rebuild"]).status.success());
+    assert!(run(&main, cache.path(), &["subtree", "add", "util", "../util"]).status.success());
+
+    let out = stdout(&run(&main, cache.path(), &["search", "SubtreeProbe"]));
+    assert!(out.contains("U.php"), "{out}");
+    assert!(!out.contains("orm_annotation.php"), "excluded file of a subtree was read: {out}");
+    assert!(!out.contains("V.php"), "excluded directory of a subtree was read: {out}");
+}

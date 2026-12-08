@@ -1821,27 +1821,9 @@ pub(super) fn with_subtypes(conn: &Connection, roots: &[String]) -> Result<Vec<S
 /// What the type extends or implements: the FQN each name resolves to (`None` when the index
 /// did not record it), the name as written, and `extends`/`implements`.
 fn direct_parents(conn: &Connection, child: &str) -> Result<Vec<(Option<String>, String, String)>> {
-    let sql = format!(
-        "SELECT s.file_id, s.line, i.parent_name, i.kind FROM symbols s
-         JOIN inheritance i ON i.child_id = s.id
-         WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS}"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt
-        .query_map(params![child], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
+    Ok(db::class_parents(conn, child)?
         .into_iter()
-        .map(|(file_id, line, name, kind)| {
-            (resolve_parent(conn, file_id, line, &name), name, kind)
-        })
+        .map(|p| (resolve_parent(conn, p.file_id, p.line, &p.parent_name), p.parent_name, p.kind))
         .collect())
 }
 

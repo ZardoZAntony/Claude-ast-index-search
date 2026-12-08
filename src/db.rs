@@ -1629,6 +1629,13 @@ fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+fn is_sqlite_readonly(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ReadOnly
+    )
+}
+
 fn install_or_recover_target_cache_owner(
     cache_base: &Path,
     cache_dir: &Path,
@@ -5105,7 +5112,8 @@ fn try_apply_optional_index_migrations(
 
     match migration_result {
         Ok(()) => Ok(()),
-        Err(error) if is_sqlite_busy(&error) => Ok(()),
+        // Optional: a read-only index of an older release still answers without them.
+        Err(error) if is_sqlite_busy(&error) || is_sqlite_readonly(&error) => Ok(()),
         Err(error) => Err(error).context("failed to optimize legacy index schema"),
     }
 }
@@ -11526,14 +11534,18 @@ pub struct ClassDeclaration {
     pub external: bool,
 }
 
-/// Declarations of the class-like `fqn`, ordered by path.
-pub fn class_declarations(conn: &Connection, fqn: &str) -> Result<Vec<ClassDeclaration>> {
-    let mut stmt = conn.prepare_cached(&format!(
+fn class_declarations_sql() -> String {
+    format!(
         "SELECT f.path, f.root_path, s.line, s.kind, s.file_id, f.external
          FROM symbols s JOIN files f ON f.id = s.file_id
          WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS}
          ORDER BY f.path"
-    ))?;
+    )
+}
+
+/// Declarations of the class-like `fqn`, ordered by path.
+pub fn class_declarations(conn: &Connection, fqn: &str) -> Result<Vec<ClassDeclaration>> {
+    let mut stmt = conn.prepare_cached(&class_declarations_sql())?;
     let rows = stmt
         .query_map(params![fqn], |row| {
             Ok(ClassDeclaration {
@@ -11549,22 +11561,74 @@ pub fn class_declarations(conn: &Connection, fqn: &str) -> Result<Vec<ClassDecla
     Ok(rows)
 }
 
+fn is_declared_class_sql() -> String {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS})"
+    )
+}
+
 /// Whether a class-like symbol is declared as `fqn`.
 pub fn is_declared_class(conn: &Connection, fqn: &str) -> Result<bool> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT EXISTS(SELECT 1 FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS})"
-    ))?;
+    let mut stmt = conn.prepare_cached(&is_declared_class_sql())?;
     Ok(stmt.query_row(params![fqn], |row| row.get(0))?)
+}
+
+fn declared_class_spellings_sql() -> String {
+    format!(
+        "SELECT DISTINCT qualified_name FROM symbols
+         WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS}"
+    )
 }
 
 /// The letter cases the class-like `fqn` is declared in, as stored.
 pub fn declared_class_spellings(conn: &Connection, fqn: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT DISTINCT qualified_name FROM symbols
-         WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS}"
-    ))?;
+    let mut stmt = conn.prepare_cached(&declared_class_spellings_sql())?;
     let rows = stmt
         .query_map(params![fqn], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn classes_inheriting_name_sql() -> String {
+    format!(
+        "SELECT s.qualified_name, s.file_id, s.line, i.parent_name FROM inheritance i
+         JOIN symbols s ON s.id = i.child_id
+         WHERE {PARENT_SHORT_NAME_SQL} = ?1 COLLATE NOCASE
+           AND s.qualified_name IS NOT NULL AND s.kind IN {CLASS_KINDS}
+         ORDER BY s.kind, s.id, i.id"
+    )
+}
+
+/// A name the `extends`/`implements` of a class-like symbol gives, as written, and which of the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassParent {
+    pub file_id: i64,
+    pub line: i64,
+    pub parent_name: String,
+    pub kind: String,
+}
+
+fn class_parents_sql() -> String {
+    format!(
+        "SELECT s.file_id, s.line, i.parent_name, i.kind FROM symbols s
+         JOIN inheritance i ON i.child_id = s.id
+         WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS}"
+    )
+}
+
+/// What the class-like `fqn` extends or implements, by name as written; `file_id` and `line` are
+/// those of the declaration.
+pub fn class_parents(conn: &Connection, fqn: &str) -> Result<Vec<ClassParent>> {
+    let mut stmt = conn.prepare_cached(&class_parents_sql())?;
+    let rows = stmt
+        .query_map(params![fqn], |row| {
+            Ok(ClassParent {
+                file_id: row.get(0)?,
+                line: row.get(1)?,
+                parent_name: row.get(2)?,
+                kind: row.get(3)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -11582,13 +11646,7 @@ pub struct InheritingClass {
 /// alone or qualified (`DataManager`, `Entity\DataManager`, `\App\DataManager`), in any letter
 /// case. Ordered by kind, then as declared.
 pub fn classes_inheriting_name(conn: &Connection, short_name: &str) -> Result<Vec<InheritingClass>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT s.qualified_name, s.file_id, s.line, i.parent_name FROM inheritance i
-         JOIN symbols s ON s.id = i.child_id
-         WHERE {PARENT_SHORT_NAME_SQL} = ?1 COLLATE NOCASE
-           AND s.qualified_name IS NOT NULL AND s.kind IN {CLASS_KINDS}
-         ORDER BY s.kind, s.id, i.id"
-    ))?;
+    let mut stmt = conn.prepare_cached(&classes_inheriting_name_sql())?;
     let rows = stmt
         .query_map(params![short_name], |row| {
             Ok(InheritingClass {
@@ -11761,29 +11819,29 @@ mod tests {
         details.join("\n")
     }
 
+    fn plan(conn: &Connection, sql: &str) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(["x"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
     #[test]
     fn class_lookups_in_any_letter_case_seek_in_the_nocase_index() {
         let conn = create_test_db();
         for sql in [
-            format!(
-                "SELECT f.path FROM symbols s JOIN files f ON f.id = s.file_id
-                 WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS} ORDER BY f.path"
-            ),
-            format!(
-                "SELECT EXISTS(SELECT 1 FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS})"
-            ),
+            class_declarations_sql(),
+            is_declared_class_sql(),
+            declared_class_spellings_sql(),
+            class_parents_sql(),
         ] {
-            let plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map(["app\\user"], |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
+            let plan = plan(&conn, &sql);
             assert!(
                 plan.iter()
                     .any(|step| step.contains("idx_symbols_qualified_name_nocase (qualified_name=?)")),
-                "{plan:?}"
+                "{sql}: {plan:?}"
             );
         }
     }
@@ -11791,16 +11849,7 @@ mod tests {
     #[test]
     fn subtypes_by_parent_short_name_seek_in_its_index() {
         let conn = create_test_db();
-        let plan = conn
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN SELECT i.child_id FROM inheritance i JOIN symbols s ON s.id = i.child_id
-                 WHERE {PARENT_SHORT_NAME_SQL} = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS}"
-            ))
-            .unwrap()
-            .query_map(["DataManager"], |row| row.get::<_, String>(3))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let plan = plan(&conn, &classes_inheriting_name_sql());
         assert!(
             plan.iter().any(|step| step.contains("idx_inheritance_parent_short (<expr>=?)")),
             "{plan:?}"
