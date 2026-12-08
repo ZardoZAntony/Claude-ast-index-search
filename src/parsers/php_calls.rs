@@ -4,9 +4,13 @@
 //! A receiver's type comes from what the code states: `$this`, `self::`/`static::`/`parent::`,
 //! `Foo::`, `new Foo`, a typed or promoted property, a typed parameter, `/** @var Foo $x */`,
 //! the declared return type of a method called on a known type, and a `class-string<T>`
-//! template (`getHandler(Foo::class)` returning `T`). A variable whose latest binding states no
-//! type — a `foreach`, a destructuring, an unknown call — is unknown rather than guessed.
+//! template (`getHandler(Foo::class)` returning `T`). A call whose declaration leaves the result
+//! open (or is not found) and whose only argument is `Foo::class` — a service locator's
+//! `get(Foo::class)` — is taken to return `Foo` when the next method called on it is one `Foo`
+//! has. A variable whose latest binding states no type — a `foreach`, a destructuring, an
+//! unknown call — is unknown rather than guessed.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -31,7 +35,12 @@ pub struct ConstRef {
 
 #[derive(Debug, Clone)]
 pub struct CallSite {
+    /// Where the call expression starts: the receiver's first line.
     pub line: usize,
+    /// Where the method (class, function) name stands.
+    pub name_line: usize,
+    /// Byte offset of the name in its line, from 0.
+    pub name_column: usize,
     /// `method`, `static`, `new` or `function`.
     pub kind: &'static str,
     /// The method called (`__construct` for `new`), or the function.
@@ -40,7 +49,8 @@ pub struct CallSite {
     pub receiver: String,
     pub receiver_type: Option<String>,
     /// What stated the type: `this`, `self`, `static`, `parent`, `class`, `new`, `property`,
-    /// `param`, `@var`, `return`, `template`, `catch`, `enum`; `unknown` when nothing did.
+    /// `param`, `@var`, `return`, `template`, `class-string`, `catch`, `enum`; `unknown` when
+    /// nothing did.
     pub resolved_by: &'static str,
     /// Class constants and enum cases passed as arguments (not those of nested calls).
     pub constants: Vec<ConstRef>,
@@ -83,14 +93,7 @@ pub fn method_calls(
     let Some(body) = method_node.child_by_field_name("body") else {
         return Ok(None);
     };
-    let this = classes.class(this_class);
-    let ctx = Ctx {
-        src: content,
-        names: &names,
-        class: this.as_ref().map(|c| c.fqn.clone()).unwrap_or_else(|| this_class.to_string()),
-        parent: this.as_ref().and_then(|c| c.parent.clone()),
-        classes,
-    };
+    let ctx = Ctx::new(content, &names, this_class, classes);
     let mut found = Vec::new();
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
@@ -108,6 +111,92 @@ pub fn method_calls(
         end_line: php_ast::end_line(method_node),
         calls: found.into_iter().map(|(_, site)| site).collect(),
     }))
+}
+
+/// Calls of method `method` (any letter case; `->`, `?->` or `::`) whose name stands on one of
+/// `lines`, anywhere in `content`: in methods, functions, closures and code outside classes. In a
+/// trait `$this` stands for the trait. Sorted by where the name stands.
+pub fn calls_named(
+    content: &str,
+    method: &str,
+    lines: &[usize],
+    classes: &dyn Classes,
+) -> Result<Vec<CallSite>> {
+    let mut lines = lines.to_vec();
+    lines.sort_unstable();
+    lines.dedup();
+    let tree = php_ast::parse(content)?;
+    let root = tree.root_node();
+    let names = Names::of(root, content);
+    let classes = FileClasses {
+        root,
+        src: content,
+        names: &names,
+        declared: OnceCell::new(),
+        index: classes,
+    };
+    let spans_a_line = |node: Node| {
+        let first = lines.partition_point(|l| *l < php_ast::line(node));
+        lines.get(first).is_some_and(|l| *l <= php_ast::end_line(node))
+    };
+    let mut found = Vec::new();
+    // Each node with the class `$this` stands for in it: none outside classes and in anonymous ones.
+    let mut stack: Vec<(Node, Rc<str>)> = vec![(root, Rc::from(""))];
+    while let Some((node, class)) = stack.pop() {
+        if !spans_a_line(node) {
+            continue;
+        }
+        let class = match node.kind() {
+            "anonymous_class" => Rc::from(""),
+            kind if php_ast::CLASS_LIKE_KINDS.contains(&kind) => {
+                Rc::from(php_model::declared_fqn(node, content, &names).unwrap_or_default())
+            }
+            _ => class,
+        };
+        let named = matches!(
+            node.kind(),
+            "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression"
+        ) && node.child_by_field_name("name").is_some_and(|n| {
+            lines.binary_search(&php_ast::line(n)).is_ok()
+                && php_ast::text(n, content).eq_ignore_ascii_case(method)
+        });
+        if named {
+            if let Some(site) = Ctx::new(content, &names, &class, &classes).call_site(node) {
+                found.push(site);
+            }
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().map(|child| (child, class.clone())));
+    }
+    found.sort_by_key(|site| (site.name_line, site.name_column));
+    Ok(found)
+}
+
+/// The classes of a file being read, from its own syntax tree, before those of the index: the
+/// file need not be parsed again for its own class.
+struct FileClasses<'t> {
+    root: Node<'t>,
+    src: &'t str,
+    names: &'t Names,
+    declared: OnceCell<Vec<Rc<ClassModel>>>,
+    index: &'t dyn Classes,
+}
+
+impl Classes for FileClasses<'_> {
+    fn class(&self, fqn: &str) -> Option<Rc<ClassModel>> {
+        let declared = self.declared.get_or_init(|| {
+            php_model::class_models_in(self.root, self.src, self.names)
+                .into_iter()
+                .map(Rc::new)
+                .collect()
+        });
+        declared
+            .iter()
+            .find(|c| c.fqn.eq_ignore_ascii_case(fqn))
+            .cloned()
+            .or_else(|| self.index.class(fqn))
+    }
 }
 
 /// The method `name` a type has: declared in the class, a trait it uses, a parent, or — for an
@@ -174,7 +263,8 @@ struct Ctx<'a> {
     src: &'a str,
     names: &'a Names,
     class: String,
-    parent: Option<String>,
+    /// What `class` extends, read when `parent` is first met.
+    parent: OnceCell<Option<String>>,
     classes: &'a dyn Classes,
 }
 
@@ -200,13 +290,34 @@ const CALL_KINDS: [&str; 5] = [
     "function_call_expression",
 ];
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    /// `this_class` is the class `$this` stands for; empty outside classes.
+    fn new(src: &'a str, names: &'a Names, this_class: &str, classes: &'a dyn Classes) -> Self {
+        Ctx {
+            src,
+            names,
+            class: this_class.to_string(),
+            parent: OnceCell::new(),
+            classes,
+        }
+    }
+
+    fn parent(&self) -> Option<String> {
+        self.parent
+            .get_or_init(|| {
+                self.own_class()
+                    .and_then(|c| self.classes.class(&c))
+                    .and_then(|c| c.parent.clone())
+            })
+            .clone()
+    }
+
     fn text(&self, node: Node) -> &str {
         php_ast::text(node, self.src)
     }
 
     fn call_site(&self, node: Node) -> Option<CallSite> {
-        let (kind, method, receiver, typed, arguments) = match node.kind() {
+        let (kind, name_node, receiver, typed, arguments) = match node.kind() {
             "member_call_expression" | "nullsafe_member_call_expression" => {
                 let object = node.child_by_field_name("object")?;
                 let name = node.child_by_field_name("name")?;
@@ -215,7 +326,7 @@ impl Ctx<'_> {
                 }
                 (
                     "method",
-                    self.text(name).to_string(),
+                    name,
                     self.text(object).to_string(),
                     self.type_of(object),
                     node.child_by_field_name("arguments"),
@@ -229,7 +340,7 @@ impl Ctx<'_> {
                 }
                 (
                     "static",
-                    self.text(name).to_string(),
+                    name,
                     self.text(scope).to_string(),
                     self.scope_type(scope),
                     node.child_by_field_name("arguments"),
@@ -241,7 +352,7 @@ impl Ctx<'_> {
                 })?;
                 (
                     "new",
-                    "__construct".to_string(),
+                    class,
                     self.text(class).to_string(),
                     self.class_name_type(class).map(|t| (t, "new")),
                     php_ast::named_children(node)
@@ -266,7 +377,7 @@ impl Ctx<'_> {
                 }
                 (
                     "function",
-                    written.trim_start_matches('\\').to_string(),
+                    function,
                     String::new(),
                     None,
                     node.child_by_field_name("arguments"),
@@ -274,6 +385,14 @@ impl Ctx<'_> {
             }
             _ => return None,
         };
+        let method = match kind {
+            "new" => "__construct".to_string(),
+            _ => self.text(name_node).trim_start_matches('\\').to_string(),
+        };
+        // A class guessed from a `Foo::class` argument counts only when it has the method called.
+        let typed = typed.filter(|(t, by)| {
+            *by != "class-string" || find_method(self.classes, t, &method).is_some()
+        });
         let (constants, classes) = arguments
             .map(|a| self.argument_constants(a))
             .unwrap_or_default();
@@ -283,6 +402,8 @@ impl Ctx<'_> {
         };
         Some(CallSite {
             line: php_ast::line(node),
+            name_line: php_ast::line(name_node),
+            name_column: name_node.start_position().column,
             kind,
             method,
             receiver,
@@ -297,9 +418,9 @@ impl Ctx<'_> {
     fn scope_type(&self, scope: Node) -> Typed {
         match scope.kind() {
             "relative_scope" => match self.text(scope).to_ascii_lowercase().as_str() {
-                "self" => Some((self.class.clone(), "self")),
-                "static" => Some((self.class.clone(), "static")),
-                "parent" => self.parent.clone().map(|p| (p, "parent")),
+                "self" => self.own_class().map(|c| (c, "self")),
+                "static" => self.own_class().map(|c| (c, "static")),
+                "parent" => self.parent().map(|p| (p, "parent")),
                 _ => None,
             },
             "name" | "qualified_name" | "relative_name" => {
@@ -312,8 +433,8 @@ impl Ctx<'_> {
     fn class_name_type(&self, name: Node) -> Option<String> {
         let written = self.text(name);
         match written.to_ascii_lowercase().as_str() {
-            "self" | "static" => Some(self.class.clone()),
-            "parent" => self.parent.clone(),
+            "self" | "static" => self.own_class(),
+            "parent" => self.parent(),
             _ => Some(self.names.resolve_class(written, name.start_byte())),
         }
     }
@@ -324,7 +445,7 @@ impl Ctx<'_> {
             "variable_name" => {
                 let var = self.text(expr).trim_start_matches('$');
                 if var == "this" {
-                    return Some((self.class.clone(), "this"));
+                    return self.own_class().map(|c| (c, "this"));
                 }
                 self.variable_type(var, expr)
             }
@@ -341,14 +462,12 @@ impl Ctx<'_> {
                 property_type(self.classes, &owner, self.text(name)).map(|t| (t, "property"))
             }
             "member_call_expression" | "nullsafe_member_call_expression" => {
-                let (owner, _) = self.type_of(expr.child_by_field_name("object")?)?;
-                let name = self.text(expr.child_by_field_name("name")?);
-                self.return_type(&owner, name, expr)
+                let owner = self.type_of(expr.child_by_field_name("object")?);
+                self.return_type(owner, expr)
             }
             "scoped_call_expression" => {
-                let (owner, _) = self.scope_type(expr.child_by_field_name("scope")?)?;
-                let name = self.text(expr.child_by_field_name("name")?);
-                self.return_type(&owner, name, expr)
+                let owner = self.scope_type(expr.child_by_field_name("scope")?);
+                self.return_type(owner, expr)
             }
             "class_constant_access_expression" => {
                 // `Status::Active`: an enum case is an instance of its enum.
@@ -376,24 +495,45 @@ impl Ctx<'_> {
         }
     }
 
-    /// The type a call to `owner::name` returns.
-    fn return_type(&self, owner: &str, name: &str, call: Node) -> Typed {
-        let (declaring, method) = find_method(self.classes, owner, name)?;
-        if let Some(position) = method.returns_class_of_param {
-            let argument = call
-                .child_by_field_name("arguments")
-                .map(php_ast::named_children)
-                .and_then(|args| args.into_iter().nth(position));
-            if let Some(class) = argument.and_then(|a| self.class_string(a)) {
-                return Some((class, "template"));
+    /// The type a method call on `owner` returns: the declared one; when the declaration leaves
+    /// it open or the method is not found, the class of a sole `Foo::class` argument.
+    fn return_type(&self, owner: Typed, call: Node) -> Typed {
+        let name = call.child_by_field_name("name").filter(|n| n.kind() == "name")?;
+        let found = owner.and_then(|(owner, _)| {
+            find_method(self.classes, &owner, self.text(name)).map(|found| (owner, found))
+        });
+        if let Some((owner, (declaring, method))) = found {
+            if let Some(position) = method.returns_class_of_param {
+                let argument = call
+                    .child_by_field_name("arguments")
+                    .map(php_ast::named_children)
+                    .and_then(|args| args.into_iter().nth(position));
+                if let Some(class) = argument.and_then(|a| self.class_string(a)) {
+                    return Some((class, "template"));
+                }
+            }
+            if let Some(t) = &method.returns {
+                let t = match t {
+                    TypeRef::Class(c) => c.clone(),
+                    TypeRef::SelfType => declaring.fqn.clone(),
+                    TypeRef::Static => owner,
+                };
+                return Some((t, "return"));
+            }
+            if !method.returns_any {
+                return None;
             }
         }
-        let t = match method.returns? {
-            TypeRef::Class(c) => c,
-            TypeRef::SelfType => declaring.fqn.clone(),
-            TypeRef::Static => owner.to_string(),
-        };
-        Some((t, "return"))
+        self.sole_class_argument(call).map(|c| (c, "class-string"))
+    }
+
+    /// `Foo` of a call whose only argument is `Foo::class`.
+    fn sole_class_argument(&self, call: Node) -> Option<String> {
+        let arguments = call.child_by_field_name("arguments")?;
+        match php_ast::named_children(arguments).as_slice() {
+            [only] if only.kind() == "argument" => self.class_string(*only),
+            _ => None,
+        }
     }
 
     /// `Foo::class` in an argument.
@@ -587,8 +727,13 @@ impl Ctx<'_> {
     fn concrete(&self, t: TypeRef) -> Option<String> {
         match t {
             TypeRef::Class(c) => Some(c),
-            TypeRef::SelfType | TypeRef::Static => Some(self.class.clone()),
+            TypeRef::SelfType | TypeRef::Static => self.own_class(),
         }
+    }
+
+    /// The class `$this`, `self::` and `static::` stand for; none in code outside a class.
+    fn own_class(&self) -> Option<String> {
+        (!self.class.is_empty()).then(|| self.class.clone())
     }
 
     fn var_name<'s>(&'s self, node: Node) -> &'s str {
@@ -968,5 +1113,143 @@ class Svc
         let sites = calls(&fixture, src, "A", "f");
         let names: Vec<&str> = sites.iter().map(|s| s.method.as_str()).collect();
         assert_eq!(names, vec!["plural_form", "App\\helper"]);
+    }
+
+    const LOCATOR: &str = r#"<?php
+namespace Bitrix\Main\DI;
+final class ServiceLocator
+{
+    public static function getInstance(): static {}
+    public function get(string $id): mixed {}
+    public function name(string $id): string {}
+    public function service(string $id): Service {}
+}
+"#;
+
+    const USE_CASE: &str = r#"<?php
+namespace App\UseCase;
+final class EnsureGuid
+{
+    public function execute(int $id): Guid {}
+}
+interface Guid { public function toString(): string; }
+"#;
+
+    const USER: &str = "<?php\nnamespace App;\nclass User { public function name(): string {} }\n";
+
+    #[test]
+    fn a_sole_class_string_argument_types_an_open_result() {
+        let src = r#"<?php
+namespace App;
+use App\UseCase\EnsureGuid;
+use Bitrix\Main\DI\ServiceLocator;
+final class Packet
+{
+    public function fill(ServiceLocator $locator, $em): void
+    {
+        ServiceLocator::getInstance()->get(EnsureGuid::class)->execute(1);
+        ServiceLocator::getInstance()->get(EnsureGuid::class)
+            ->execute(2);
+        $locator->get(EnsureGuid::class)?->execute(3);
+        $useCase = $locator->get(EnsureGuid::class);
+        $useCase->execute(4);
+        $this->container->get(EnsureGuid::class)->execute(5)->toString();
+    }
+}
+"#;
+        let fixture = Fixture::of(&[LOCATOR, USE_CASE, src]);
+        let sites = calls(&fixture, src, "App\\Packet", "fill");
+        let at = |method: &str, line: usize| {
+            sites
+                .iter()
+                .find(|s| s.method == method && s.name_line == line)
+                .unwrap_or_else(|| panic!("{method} at {line}: {sites:#?}"))
+        };
+        for line in [9, 11, 12, 14, 15] {
+            let execute = at("execute", line);
+            assert_eq!(execute.receiver_type.as_deref(), Some("App\\UseCase\\EnsureGuid"), "{line}");
+            assert_eq!(execute.resolved_by, "class-string", "{line}");
+        }
+        let wrapped = at("execute", 11);
+        assert_eq!(wrapped.line, 10, "the call starts where its receiver does");
+        assert_eq!(wrapped.name_column, 14);
+        // The declared type of `get` on a known receiver is `mixed`: the call itself stays typed.
+        assert_eq!(at("get", 9).resolved_by, "return");
+        let to_string = at("toString", 15);
+        assert_eq!(to_string.receiver_type.as_deref(), Some("App\\UseCase\\Guid"));
+        assert_eq!(to_string.resolved_by, "return");
+    }
+
+    #[test]
+    fn a_class_string_argument_does_not_override_what_is_declared_or_missing() {
+        let src = r#"<?php
+namespace App;
+use App\UseCase\EnsureGuid;
+use Bitrix\Main\DI\ServiceLocator;
+final class Packet
+{
+    public function fill(ServiceLocator $locator, $em): void
+    {
+        $locator->get(EnsureGuid::class)->missing();
+        $locator->get(EnsureGuid::class, 'fallback')->execute(1);
+        $locator->service(EnsureGuid::class)->execute(2);
+        $locator->name(EnsureGuid::class)->execute(3);
+        $em->getRepository(User::class)->find(4);
+    }
+}
+"#;
+        let fixture = Fixture::of(&[LOCATOR, USE_CASE, USER, src]);
+        let sites = calls(&fixture, src, "App\\Packet", "fill");
+        let on = |method: &str, line: usize| {
+            sites
+                .iter()
+                .find(|s| s.method == method && s.name_line == line)
+                .unwrap_or_else(|| panic!("{method} at {line}: {sites:#?}"))
+        };
+        assert_eq!(on("missing", 9).receiver_type, None, "EnsureGuid has no `missing`");
+        assert_eq!(on("execute", 10).receiver_type, None, "two arguments");
+        let declared = on("execute", 11);
+        assert_eq!(declared.receiver_type.as_deref(), Some("Bitrix\\Main\\DI\\Service"));
+        assert_eq!(declared.resolved_by, "return");
+        assert_eq!(on("execute", 12).receiver_type, None, "`name` returns a string");
+        assert_eq!(on("find", 13).receiver_type, None, "a repository of User is no User");
+    }
+
+    #[test]
+    fn calls_named_reads_code_outside_classes_and_only_the_lines_asked() {
+        let src = r#"<?php
+use App\UseCase\EnsureGuid;
+$locator = \Bitrix\Main\DI\ServiceLocator::getInstance();
+$locator->get(EnsureGuid::class)->EXECUTE(1);
+function run(): void { (new EnsureGuid())->execute(2); }
+$anonymous = new class { public function f(): void { $this->execute(3); } };
+$locator->get(EnsureGuid::class)->execute(4);
+"#;
+        let fixture = Fixture::of(&[LOCATOR, USE_CASE]);
+        let sites = calls_named(src, "execute", &[6, 4, 5], &fixture).unwrap();
+        let lines: Vec<usize> = sites.iter().map(|s| s.name_line).collect();
+        assert_eq!(lines, vec![4, 5, 6]);
+        assert_eq!(sites[0].receiver_type.as_deref(), Some("App\\UseCase\\EnsureGuid"));
+        assert_eq!(sites[0].resolved_by, "class-string");
+        assert_eq!(sites[0].name_column, src.lines().nth(3).unwrap().find("EXECUTE").unwrap());
+        assert_eq!(sites[1].resolved_by, "new");
+        assert_eq!(sites[2].receiver_type, None, "`$this` of an anonymous class names no class");
+    }
+
+    #[test]
+    fn calls_named_reads_the_class_of_the_file_from_its_own_tree() {
+        let src = r#"<?php
+namespace App;
+final class Holder
+{
+    public function __construct(private \App\UseCase\EnsureGuid $useCase) {}
+    public function run(): void { $this->useCase->execute(1); }
+}
+"#;
+        // The index knows the use case, not the holder.
+        let fixture = Fixture::of(&[USE_CASE]);
+        let sites = calls_named(src, "execute", &[6], &fixture).unwrap();
+        assert_eq!(sites[0].receiver_type.as_deref(), Some("App\\UseCase\\EnsureGuid"));
+        assert_eq!(sites[0].resolved_by, "property");
     }
 }

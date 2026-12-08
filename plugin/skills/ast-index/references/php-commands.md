@@ -53,17 +53,23 @@ Method names are matched case-insensitively (`GetList` called as `getList`).
 - **`callers Type::method`** infers the receiver of each call (`$this`, `self::`,
   `parent::`, `$this->prop` from typed/promoted properties or `@var`, `$var` from typed
   parameters, `@var`, `new`, `get(Foo::class)` within the same function, `(new Foo)->`,
-  `Foo::`). A variable reassigned or bound by `foreach` on the way is reported as not
-  inferred rather than guessed. Output: declarations (including anonymous classes), calls on
+  `Foo::`); a call the line alone leaves untyped is read from the syntax tree as `callees`
+  reads it (chains over several lines, inherited properties, declared return types,
+  `get(Foo::class)->method()`). A variable reassigned or bound by `foreach` on the way is
+  reported as not inferred rather than guessed. Output: declarations (including anonymous classes), calls on
   the type or its subtypes, calls typed as a supertype that declares the method (these may
   dispatch to the type at run time), calls whose receiver could not be inferred (check these
   by hand), and same-named methods of unrelated types (excluded).
 - **`callees Type::method`** is the other direction: the calls the method makes, read from
-  its syntax tree (a call over several lines is one call at the line it starts on), each with
+  its syntax tree (a call over several lines is one call at the line it starts on, `line`; the
+  method name's line is `name_line`), each with
   the type its receiver resolves to and what stated it (`this`, `self`, `parent`, `class`,
   `new`, `property` — typed, promoted or `@var`, `param`, `@var`, `instanceof` — inside the
   `if` or after a guard that returns, `return` — the declared return type of a call on a known
-  type, `template` — `@return T` with `@param class-string<T>`, as in `getHandler(Foo::class)`),
+  type, `template` — `@return T` with `@param class-string<T>`, as in `getHandler(Foo::class)`,
+  `class-string` — a call whose declaration leaves the result open (no type, `mixed`, `object`,
+  a template) or is not found, with `Foo::class` its only argument, as a service locator's
+  `get(Foo::class)`, taken as `Foo` only when `Foo` has the method called on it),
   where the method is declared (`declared_in` when inherited — a trait method is read with
   `$this` as the class using the trait, `declared_at`), class constants
   and enum cases passed as arguments (`constants`), `Foo::class` arguments (`classes`). An

@@ -1,14 +1,15 @@
 //! PHP classes of the index read structurally on demand: class models for following calls,
 //! class constants and enum cases for folding values, functions by name.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rusqlite::Connection;
 
-use super::php::{definitions, read_lossy};
+use super::php::{class_spellings, definitions_by_spelling, read_lossy, DefRow, Spellings};
 use crate::parsers::php_ast::{self, Names};
 use crate::parsers::php_calls::Classes;
 use crate::parsers::php_eval::{Constants, Evaluator, Val};
@@ -22,6 +23,9 @@ pub(super) struct IndexClasses<'a> {
     /// Lowercased FQN → (path for output, file content).
     sources: RefCell<HashMap<String, (String, Rc<String>)>>,
     files: RefCell<HashMap<PathBuf, Rc<String>>>,
+    /// Lowercased FQN → stored spellings, read once: a lookup by spelling uses the index, and a
+    /// class the index lacks (`Exception`, vendor) costs no query.
+    spellings: OnceCell<Arc<Spellings>>,
 }
 
 impl<'a> IndexClasses<'a> {
@@ -32,7 +36,25 @@ impl<'a> IndexClasses<'a> {
             models: RefCell::new(HashMap::new()),
             sources: RefCell::new(HashMap::new()),
             files: RefCell::new(HashMap::new()),
+            spellings: OnceCell::new(),
         }
+    }
+
+    /// Uses spellings another thread has read: reading them again in parallel contends in SQLite.
+    pub(super) fn with_spellings(self, spellings: Arc<Spellings>) -> Self {
+        let _ = self.spellings.set(spellings);
+        self
+    }
+
+    fn spellings(&self) -> Arc<Spellings> {
+        self.spellings
+            .get_or_init(|| Arc::new(class_spellings(self.conn).unwrap_or_default()))
+            .clone()
+    }
+
+    /// Declarations of class-like `fqn` in any letter case, ordered by path.
+    fn definitions(&self, fqn: &str) -> Vec<DefRow> {
+        definitions_by_spelling(self.conn, self.root, &self.spellings(), fqn).unwrap_or_default()
     }
 
     /// Path (for output) and content of the file declaring `fqn`.
@@ -122,7 +144,7 @@ impl Classes for IndexClasses<'_> {
             return found.clone();
         }
         let mut found = None;
-        for def in definitions(self.conn, self.root, fqn).unwrap_or_default() {
+        for def in self.definitions(fqn) {
             let Some(content) = self.read(&def.abs) else {
                 continue;
             };

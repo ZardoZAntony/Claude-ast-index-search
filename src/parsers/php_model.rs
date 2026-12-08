@@ -32,6 +32,9 @@ pub struct MethodModel {
     /// Abstract, or declared in an interface: no body to follow.
     pub is_abstract: bool,
     pub returns: Option<TypeRef>,
+    /// The declaration leaves the result open — no return type, `mixed`, `object` or a template
+    /// parameter — rather than naming a scalar, an array or several classes.
+    pub returns_any: bool,
     /// `@template T` + `@param class-string<T> $x` + `@return T`: the call returns an instance
     /// of the class passed at this argument position.
     pub returns_class_of_param: Option<usize>,
@@ -77,10 +80,15 @@ pub fn class_models(content: &str) -> Result<Vec<ClassModel>> {
     let tree = php_ast::parse(content)?;
     let root = tree.root_node();
     let names = Names::of(root, content);
-    Ok(php_ast::class_like_nodes(root)
+    Ok(class_models_in(root, content, &names))
+}
+
+/// Every class-like declaration of a file already parsed.
+pub fn class_models_in(root: Node, src: &str, names: &Names) -> Vec<ClassModel> {
+    php_ast::class_like_nodes(root)
         .into_iter()
-        .filter_map(|node| class_model(node, content, &names))
-        .collect())
+        .filter_map(|node| class_model(node, src, names))
+        .collect()
 }
 
 /// The declaration of class-like `fqn` in a parsed file.
@@ -155,6 +163,7 @@ fn class_model(node: Node, src: &str, names: &Names) -> Option<ClassModel> {
     let Some(body) = node.child_by_field_name("body") else {
         return Some(model);
     };
+    let class_templates = doc_before(node, src).map(DocTags::parse).unwrap_or_default().templates;
     for member in php_ast::named_children(body).iter() {
         let doc = doc_before(*member, src);
         match member.kind() {
@@ -182,7 +191,7 @@ fn class_model(node: Node, src: &str, names: &Names) -> Option<ClassModel> {
                 }
             }
             "method_declaration" => {
-                let method = method_model(*member, doc, src, names, kind == "interface");
+                let method = method_model(*member, doc, src, names, kind == "interface", &class_templates);
                 if method.name.eq_ignore_ascii_case("__construct") {
                     for (name, t) in promoted_properties(*member, src, names) {
                         model.properties.insert(name, t);
@@ -241,6 +250,7 @@ fn method_model(
     src: &str,
     names: &Names,
     in_interface: bool,
+    class_templates: &[String],
 ) -> MethodModel {
     let name = node
         .child_by_field_name("name")
@@ -268,18 +278,26 @@ fn method_model(
                 .collect()
         })
         .unwrap_or_default();
-    let native = node
-        .child_by_field_name("return_type")
-        .and_then(|t| type_ref(t, src, names));
+    let native_node = node.child_by_field_name("return_type");
+    let native = native_node.and_then(|t| type_ref(t, src, names));
     let tags = doc.map(DocTags::parse).unwrap_or_default();
     let returns_class_of_param = tags.class_string_return().and_then(|param| {
         params.iter().position(|p| p == &param)
     });
+    // A template parameter is no class: `@return T` must not resolve to `Ns\T`.
+    let templates = [tags.templates.as_slice(), class_templates].concat();
+    let doc_open = tags
+        .returns
+        .as_deref()
+        .is_some_and(|t| leaves_open(t, &templates));
     let returns = native.or_else(|| {
         tags.returns
             .as_deref()
+            .filter(|_| !doc_open)
             .and_then(|t| doc_type(t, node.start_byte(), names))
     });
+    let native_open = native_node.is_none_or(|t| leaves_open(php_ast::text(t, src), &[]));
+    let returns_any = returns.is_none() && native_open && (tags.returns.is_none() || doc_open);
     MethodModel {
         line: php_ast::line(node),
         end_line: php_ast::end_line(node),
@@ -289,10 +307,27 @@ fn method_model(
             || php_ast::has_child_kind(node, "abstract_modifier")
             || node.child_by_field_name("body").is_none(),
         returns,
+        returns_any,
         returns_class_of_param,
         params,
         name,
     }
+}
+
+/// A written type that admits any object: `mixed`, `object` or one of `templates`, nullable or not.
+fn leaves_open(written: &str, templates: &[String]) -> bool {
+    let mut types = written
+        .trim()
+        .trim_start_matches('?')
+        .split('|')
+        .map(str::trim)
+        .filter(|t| !t.eq_ignore_ascii_case("null"));
+    let (Some(only), None) = (types.next(), types.next()) else {
+        return false;
+    };
+    only.eq_ignore_ascii_case("mixed")
+        || only.eq_ignore_ascii_case("object")
+        || templates.iter().any(|t| t == only)
 }
 
 fn promoted_properties(ctor: Node, src: &str, names: &Names) -> Vec<(String, TypeRef)> {
@@ -504,6 +539,43 @@ abstract class Bridge
         );
         assert!(m.method("run").unwrap().is_abstract);
         assert!(!get.is_abstract);
+    }
+
+    #[test]
+    fn tells_open_return_types_from_closed_ones() {
+        let src = r#"<?php
+namespace App;
+/** @template T */
+class Locator
+{
+    public function untyped($id) {}
+    public function mixed(string $id): mixed {}
+    public function object(): ?object {}
+    /** @return mixed */
+    public function documentedMixed($id) {}
+    /**
+     * @template T
+     * @return T
+     */
+    public function template($id) {}
+    /** @return T|null */
+    public function classTemplate($id) {}
+    public function name(string $id): string {}
+    /** @return array */
+    public function documentedArray($id) {}
+    public function either(): A|B {}
+    public function concrete(): Service {}
+}
+"#;
+        let m = model(src, "App\\Locator");
+        for open in ["untyped", "mixed", "object", "documentedMixed", "template", "classTemplate"] {
+            let method = m.method(open).unwrap();
+            assert!(method.returns_any, "{open}");
+            assert_eq!(method.returns, None, "{open}");
+        }
+        for closed in ["name", "documentedArray", "either", "concrete"] {
+            assert!(!m.method(closed).unwrap().returns_any, "{closed}");
+        }
     }
 
     #[test]

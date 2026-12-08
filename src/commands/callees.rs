@@ -36,7 +36,11 @@ struct CallNode {
     receiver_type: Option<String>,
     resolved_by: &'static str,
     path: String,
+    /// Where the call starts: the receiver's first line.
     line: usize,
+    /// Where the method name stands (the receiver may span lines above it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_line: Option<usize>,
     /// The class that declares the method, when it is not the receiver's type itself
     /// (inherited from a parent or a trait, declared by an interface).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +164,7 @@ impl Walk<'_> {
             resolved_by: site.resolved_by,
             path: path.to_string(),
             line: site.line,
+            name_line: Some(site.name_line),
             declared_in: None,
             declared_at: None,
             undeclared: false,
@@ -241,6 +246,7 @@ impl Walk<'_> {
                     resolved_by: "implementation",
                     path: implementor.path.clone(),
                     line: implementor.line,
+                    name_line: None,
                     declared_in: None,
                     declared_at: Some(implementor.at()),
                     undeclared: false,
