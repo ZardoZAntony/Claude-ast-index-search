@@ -1784,30 +1784,17 @@ fn resolve_parent(
 /// Every class/interface whose `extends`/`implements` name resolves to `parent`, under any alias
 /// `parent` is imported with.
 fn direct_subtypes(conn: &Connection, parent: &str) -> Result<Vec<String>> {
-    let sql = format!(
-        "SELECT s.qualified_name, s.file_id, s.line, i.parent_name FROM inheritance i
-         JOIN symbols s ON s.id = i.child_id
-         WHERE (i.parent_name = ?1 COLLATE NOCASE OR i.parent_name LIKE '%\\' || ?1)
-           AND s.qualified_name IS NOT NULL AND s.kind IN {CLASS_KINDS}"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
     let mut out: Vec<String> = Vec::new();
+    let mut searched = HashSet::new();
     for name in local_names(conn, parent)? {
-        let children = stmt
-            .query_map(params![name], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (child, file_id, line, parent_name) in children {
-            let resolves = resolve_parent(conn, file_id, line, &parent_name)
+        if !searched.insert(short_name(&name).to_ascii_lowercase()) {
+            continue;
+        }
+        for child in db::classes_inheriting_name(conn, short_name(&name))? {
+            let resolves = resolve_parent(conn, child.file_id, child.line, &child.parent_name)
                 .is_some_and(|p| p.eq_ignore_ascii_case(parent));
-            if resolves && !out.iter().any(|c| c.eq_ignore_ascii_case(&child)) {
-                out.push(child);
+            if resolves && !out.iter().any(|c| c.eq_ignore_ascii_case(&child.qualified_name)) {
+                out.push(child.qualified_name);
             }
         }
     }

@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Canonicalize a path with a hard timeout.
@@ -4507,6 +4507,7 @@ fn create_secondary_indexes(conn: &Connection) -> Result<()> {
         "#,
     )?;
     conn.execute(CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL, [])?;
+    conn.execute(&CREATE_INHERITANCE_PARENT_SHORT_INDEX_SQL, [])?;
     Ok(())
 }
 
@@ -4721,6 +4722,18 @@ const CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL: &str = r#"
     CREATE INDEX IF NOT EXISTS idx_symbols_qualified_name_nocase
         ON symbols(qualified_name COLLATE NOCASE) WHERE qualified_name IS NOT NULL
 "#;
+/// The last segment of `inheritance.parent_name`: what follows its last `\` (`Entity\DataManager`
+/// → `DataManager`), all of it without one. `rtrim` by every other character of the name strips
+/// that segment and leaves the prefix up to the last `\`.
+const PARENT_SHORT_NAME_SQL: &str =
+    r"substr(parent_name, length(rtrim(parent_name, replace(parent_name, '\', ''))) + 1)";
+/// Subtypes by the short name of what they extend or implement, however the name is qualified.
+static CREATE_INHERITANCE_PARENT_SHORT_INDEX_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "CREATE INDEX IF NOT EXISTS idx_inheritance_parent_short
+             ON inheritance({PARENT_SHORT_NAME_SQL} COLLATE NOCASE)"
+    )
+});
 /// Class references by fully qualified name (PHP); PHP class names are case-insensitive.
 const CREATE_REFS_FQN_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS idx_refs_fqn ON refs(fqn COLLATE NOCASE) WHERE fqn IS NOT NULL";
@@ -4909,6 +4922,7 @@ struct OptionalIndexMigrations {
     drop_refs_name: bool,
     rewrite_qualified_name: bool,
     create_qualified_name_nocase: bool,
+    create_inheritance_parent_short: bool,
     create_symbols_file_line_end: bool,
     drop_symbols_file: bool,
 }
@@ -4920,6 +4934,7 @@ impl OptionalIndexMigrations {
             || self.drop_refs_name
             || self.rewrite_qualified_name
             || self.create_qualified_name_nocase
+            || self.create_inheritance_parent_short
             || self.create_symbols_file_line_end
             || self.drop_symbols_file
     }
@@ -5010,6 +5025,8 @@ fn inspect_open_migrations(
         create_qualified_name_nocase: symbols_exists
             && symbols_current
             && !index_exists(conn, "idx_symbols_qualified_name_nocase")?,
+        create_inheritance_parent_short: table_exists(conn, "inheritance")?
+            && !index_exists(conn, "idx_inheritance_parent_short")?,
         create_symbols_file_line_end: symbols_exists
             && symbols_current
             && !index_exists(conn, "idx_symbols_file_line_end")?,
@@ -5056,6 +5073,9 @@ fn apply_optional_index_migrations(
     }
     if migrations.create_qualified_name_nocase {
         conn.execute(CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL, [])?;
+    }
+    if migrations.create_inheritance_parent_short {
+        conn.execute(&CREATE_INHERITANCE_PARENT_SHORT_INDEX_SQL, [])?;
     }
     if migrations.create_symbols_file_line_end {
         conn.execute(CREATE_SYMBOLS_FILE_LINE_END_INDEX_SQL, [])?;
@@ -5145,6 +5165,10 @@ fn apply_open_migrations_transaction(
             .context("failed to create idx_symbols_file_line_end")?;
         tx.execute(DROP_SYMBOLS_FILE_INDEX_SQL, [])
             .context("failed to drop idx_symbols_file")?;
+    }
+    if table_exists(&tx, "inheritance")? {
+        tx.execute(&CREATE_INHERITANCE_PARENT_SHORT_INDEX_SQL, [])
+            .context("failed to create idx_inheritance_parent_short")?;
     }
 
     if table_exists(&tx, "refs")? {
@@ -5504,6 +5528,7 @@ const REQUIRED_RESTORE_INDEXES: &[&str] = &[
     "idx_module_deps_dep",
     "idx_inheritance_child",
     "idx_inheritance_parent",
+    "idx_inheritance_parent_short",
     "idx_refs_file",
     "idx_refs_name_file_line",
     "idx_xml_usages_class",
@@ -11544,6 +11569,39 @@ pub fn declared_class_spellings(conn: &Connection, fqn: &str) -> Result<Vec<Stri
     Ok(rows)
 }
 
+/// A class-like symbol and a name its `extends`/`implements` gives, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InheritingClass {
+    pub qualified_name: String,
+    pub file_id: i64,
+    pub line: i64,
+    pub parent_name: String,
+}
+
+/// Class-like symbols that extend or implement a type written with the short name `short_name`,
+/// alone or qualified (`DataManager`, `Entity\DataManager`, `\App\DataManager`), in any letter
+/// case. Ordered by kind, then as declared.
+pub fn classes_inheriting_name(conn: &Connection, short_name: &str) -> Result<Vec<InheritingClass>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT s.qualified_name, s.file_id, s.line, i.parent_name FROM inheritance i
+         JOIN symbols s ON s.id = i.child_id
+         WHERE {PARENT_SHORT_NAME_SQL} = ?1 COLLATE NOCASE
+           AND s.qualified_name IS NOT NULL AND s.kind IN {CLASS_KINDS}
+         ORDER BY s.kind, s.id, i.id"
+    ))?;
+    let rows = stmt
+        .query_map(params![short_name], |row| {
+            Ok(InheritingClass {
+                qualified_name: row.get(0)?,
+                file_id: row.get(1)?,
+                line: row.get(2)?,
+                parent_name: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // Files for the commands that read PHP and JS structurally
 // ---------------------------------------------------------------------------
@@ -11728,6 +11786,61 @@ mod tests {
                 "{plan:?}"
             );
         }
+    }
+
+    #[test]
+    fn subtypes_by_parent_short_name_seek_in_its_index() {
+        let conn = create_test_db();
+        let plan = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT i.child_id FROM inheritance i JOIN symbols s ON s.id = i.child_id
+                 WHERE {PARENT_SHORT_NAME_SQL} = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS}"
+            ))
+            .unwrap()
+            .query_map(["DataManager"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("idx_inheritance_parent_short (<expr>=?)")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn classes_inheriting_a_name_match_it_however_qualified() {
+        let conn = create_test_db();
+        conn.execute_batch(
+            r"INSERT INTO files (id, path, mtime, size) VALUES (1, 'src/All.php', 0, 0);
+              INSERT INTO symbols (id, file_id, name, qualified_name, kind, line) VALUES
+                  (1, 1, 'Short', 'App\Short', 'class', 3),
+                  (2, 1, 'Partial', 'App\Partial', 'class', 4),
+                  (3, 1, 'Full', 'App\Full', 'class', 5),
+                  (4, 1, 'Contract', 'App\Contract', 'interface', 6),
+                  (5, 1, 'Other', 'App\Other', 'class', 7),
+                  (6, 1, 'Longer', 'App\Longer', 'class', 8);
+              INSERT INTO inheritance (child_id, parent_name, kind) VALUES
+                  (1, 'DataManager', 'extends'),
+                  (2, 'Entity\DataManager', 'extends'),
+                  (3, '\Bitrix\Main\ORM\Data\datamanager', 'extends'),
+                  (4, 'DataManagerInterface', 'extends'),
+                  (5, 'DataManager\Other', 'extends'),
+                  (6, 'MyDataManager', 'extends');",
+        )
+        .unwrap();
+        let found: Vec<(String, String)> = classes_inheriting_name(&conn, "DATAMANAGER")
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.qualified_name, c.parent_name))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (r"App\Short".to_string(), "DataManager".to_string()),
+                (r"App\Partial".to_string(), r"Entity\DataManager".to_string()),
+                (r"App\Full".to_string(), r"\Bitrix\Main\ORM\Data\datamanager".to_string()),
+            ]
+        );
     }
 
     #[test]

@@ -308,13 +308,14 @@ fn a_backup_in_the_previous_index_layout_restores_to_the_current_one() {
     let source = harness.project.join("backup.db");
     create_source(&source, "restored.rs");
     // Older releases created `idx_symbols_file` and, before that, had no
-    // owner-lookup index at all, nor a case-insensitive one on qualified names.
+    // owner-lookup index at all, nor the case-insensitive class and subtype ones.
     Connection::open(&source)
         .unwrap()
         .execute_batch(
             "CREATE INDEX idx_symbols_file ON symbols(file_id);
              DROP INDEX idx_symbols_file_line_end;
-             DROP INDEX idx_symbols_qualified_name_nocase;",
+             DROP INDEX idx_symbols_qualified_name_nocase;
+             DROP INDEX idx_inheritance_parent_short;",
         )
         .unwrap();
 
@@ -332,6 +333,7 @@ fn a_backup_in_the_previous_index_layout_restores_to_the_current_one() {
     };
     assert!(index_exists("idx_symbols_file_line_end"));
     assert!(index_exists("idx_symbols_qualified_name_nocase"));
+    assert!(index_exists("idx_inheritance_parent_short"));
     assert!(!index_exists("idx_symbols_file"));
     assert_no_restore_artifacts(&live_db);
 }
