@@ -23,13 +23,12 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use super::php_classes::IndexClasses;
-use crate::db;
+use crate::db::{self, CLASS_KINDS};
 use crate::indexer;
 use crate::parsers::php_calls;
 
 const CONFIG_EXTENSIONS: &[&str] = &["neon", "yaml", "yml", "json", "xml"];
 const MAX_CONFIG_FILE_BYTES: u64 = 1_000_000;
-const CLASS_KINDS: &str = "('class', 'interface', 'trait', 'enum', 'object')";
 const COVERAGE: &str = "PHP code, use imports, PHPDoc types, FQN strings in PHP, \
 config files (.neon .yaml .yml .json .xml); not covered: dynamically built class names, \
 files excluded from the index";
@@ -208,84 +207,16 @@ fn refs_by_fqn(conn: &Connection, root: &Path, fqn: &str) -> Result<Vec<RefRow>>
 }
 
 pub(super) fn definitions(conn: &Connection, root: &Path, fqn: &str) -> Result<Vec<DefRow>> {
-    definitions_where(conn, root, "s.qualified_name = ?1 COLLATE NOCASE", fqn)
-}
-
-/// Declarations stored under exactly this spelling. The index on `qualified_name` serves it; a
-/// case-insensitive comparison cannot use it and reads every class.
-fn definitions_spelled(conn: &Connection, root: &Path, stored: &str) -> Result<Vec<DefRow>> {
-    definitions_where(conn, root, "s.qualified_name = ?1", stored)
-}
-
-/// Lowercased FQN → the spellings a class, interface, trait or enum is stored under.
-pub(super) type Spellings = HashMap<String, Vec<String>>;
-
-pub(super) fn class_spellings(conn: &Connection) -> Result<Spellings> {
-    let sql = format!(
-        "SELECT qualified_name FROM symbols WHERE qualified_name IS NOT NULL AND kind IN {CLASS_KINDS}"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut spellings: Spellings = HashMap::new();
-    for name in stmt.query_map([], |row| row.get::<_, String>(0))? {
-        let name = name?;
-        let stored = spellings.entry(name.to_ascii_lowercase()).or_default();
-        if !stored.contains(&name) {
-            stored.push(name);
-        }
-    }
-    Ok(spellings)
-}
-
-/// Declarations of class-like `fqn` in any letter case, through the spellings the index stores.
-pub(super) fn definitions_by_spelling(
-    conn: &Connection,
-    root: &Path,
-    spellings: &Spellings,
-    fqn: &str,
-) -> Result<Vec<DefRow>> {
-    let Some(stored) = spellings.get(&fqn.to_ascii_lowercase()) else {
-        return Ok(Vec::new());
-    };
-    let mut found = Vec::new();
-    for name in stored {
-        found.extend(definitions_spelled(conn, root, name)?);
-    }
-    if stored.len() > 1 {
-        found.sort_by(|a, b| a.path.cmp(&b.path));
-    }
-    Ok(found)
-}
-
-fn definitions_where(conn: &Connection, root: &Path, condition: &str, fqn: &str) -> Result<Vec<DefRow>> {
-    let sql = format!(
-        "SELECT f.path, f.root_path, s.line, s.kind, s.file_id, f.external
-         FROM symbols s JOIN files f ON f.id = s.file_id
-         WHERE {condition} AND s.kind IN {CLASS_KINDS}
-         ORDER BY f.path"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt
-        .query_map(params![fqn], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows
+    Ok(db::class_declarations(conn, fqn)?
         .into_iter()
-        .map(|(path, root_path, line, kind, file_id, external)| {
-            let (shown, abs) = locate(root, root_path.as_deref().unwrap_or(""), &path);
+        .map(|d| {
+            let (shown, abs) = locate(root, d.root_path.as_deref().unwrap_or(""), &d.path);
             DefRow {
                 path: shown,
-                line,
-                kind,
-                file_id,
-                external: external != 0,
+                line: d.line,
+                kind: d.kind,
+                file_id: d.file_id,
+                external: d.external,
                 abs,
             }
         })
@@ -861,13 +792,7 @@ fn implicit_same_namespace_deps(
         .filter(|(_, _, kind)| kind == "import")
         .map(|(f, _, _)| f.to_ascii_lowercase())
         .collect();
-    let known_class = |fqn: &str| -> bool {
-        let sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS})"
-        );
-        conn.query_row(&sql, params![fqn], |row| row.get(0))
-            .unwrap_or(false)
-    };
+    let known_class = |fqn: &str| db::is_declared_class(conn, fqn).unwrap_or(false);
     let mut deps: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for (fqn, line, _) in &rows {
         if fqn.eq_ignore_ascii_case(own_fqn)
@@ -1385,14 +1310,13 @@ pub fn cmd_typed_callers(root: &Path, spec: &str, limit: usize, format: &str) ->
     if roots.is_empty() {
         bail!("{}", not_defined(&conn, "type ", &type_part));
     }
-    let spellings = Arc::new(class_spellings(&conn)?);
     let types = with_subtypes(&conn, &roots)?;
     let types_lower: HashSet<String> = types.iter().map(|t| t.to_ascii_lowercase()).collect();
 
     // Declarations: the method in each type, plus anonymous classes implementing one of them.
     let mut declarations = Vec::new();
     for fqn in &types {
-        for d in definitions_by_spelling(&conn, root, &spellings, fqn)? {
+        for d in definitions(&conn, root, fqn)? {
             if let Some(line) = method_in_class(&conn, d.file_id, d.line, &method) {
                 declarations.push(Declaration {
                     path: d.path.clone(),
@@ -1420,7 +1344,7 @@ pub fn cmd_typed_callers(root: &Path, spec: &str, limit: usize, format: &str) ->
     // dispatch to these types at run time: listed separately, not excluded.
     let mut via_supertypes = Vec::new();
     for sup in supertypes(&conn, &roots)? {
-        let defs = definitions_by_spelling(&conn, root, &spellings, &sup)?;
+        let defs = definitions(&conn, root, &sup)?;
         let declares = defs.is_empty()
             || defs
                 .iter()
@@ -1512,7 +1436,7 @@ pub fn cmd_typed_callers(root: &Path, spec: &str, limit: usize, format: &str) ->
             }
         }
         if !untyped.is_empty() {
-            let tree = tree.get_or_insert_with(|| TreeTyping::start(root, &method, &spellings));
+            let tree = tree.get_or_insert_with(|| TreeTyping::start(root, &method));
             if !tree.send(Untyped { sites: untyped, content }) {
                 break;
             }
@@ -1644,11 +1568,10 @@ struct TreeTyping {
     max_workers: usize,
     root: PathBuf,
     method: String,
-    spellings: Arc<Spellings>,
 }
 
 impl TreeTyping {
-    fn start(root: &Path, method: &str, spellings: &Arc<Spellings>) -> Self {
+    fn start(root: &Path, method: &str) -> Self {
         let (sender, files) = mpsc::sync_channel::<Untyped>(QUEUED_FILES);
         let files = Arc::new(Mutex::new(files));
         let mut tree = TreeTyping {
@@ -1659,7 +1582,6 @@ impl TreeTyping {
             max_workers: super::num_cpus().min(MAX_WORKERS),
             root: root.to_path_buf(),
             method: method.to_string(),
-            spellings: spellings.clone(),
         };
         tree.add_worker(files);
         tree
@@ -1667,9 +1589,9 @@ impl TreeTyping {
 
     fn add_worker(&mut self, files: Arc<Mutex<mpsc::Receiver<Untyped>>>) {
         let (root, method) = (self.root.clone(), self.method.clone());
-        let (spellings, waiting) = (self.spellings.clone(), self.waiting.clone());
+        let waiting = self.waiting.clone();
         self.workers.push(std::thread::spawn(move || {
-            tree_receiver_types(&root, &method, &files, &waiting, spellings)
+            tree_receiver_types(&root, &method, &files, &waiting)
         }));
     }
 
@@ -1703,10 +1625,9 @@ fn tree_receiver_types(
     method: &str,
     files: &Mutex<mpsc::Receiver<Untyped>>,
     waiting: &AtomicUsize,
-    spellings: Arc<Spellings>,
 ) -> Result<Vec<TreeTyped>> {
     let conn = db::open_db_leased(root)?;
-    let classes = IndexClasses::new(&conn, root).with_spellings(spellings);
+    let classes = IndexClasses::new(&conn, root);
     let mut done = Vec::new();
     // The lock is released before the file is read: a guard in the loop condition would last
     // through the body and make the workers take turns.
@@ -1805,13 +1726,7 @@ pub(super) fn resolve_one_class(conn: &Connection, written: &str) -> Result<Stri
 
 pub(super) fn type_fqns(conn: &Connection, type_part: &str) -> Result<Vec<String>> {
     if type_part.contains('\\') {
-        let sql = format!(
-            "SELECT DISTINCT qualified_name FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS}"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let defined = stmt
-            .query_map(params![type_part], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let defined = db::declared_class_spellings(conn, type_part)?;
         if !defined.is_empty() {
             return Ok(defined);
         }

@@ -4506,6 +4506,7 @@ fn create_secondary_indexes(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_ios_asset_usages_asset ON ios_asset_usages(asset_id);
         "#,
     )?;
+    conn.execute(CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL, [])?;
     Ok(())
 }
 
@@ -4713,6 +4714,13 @@ const CREATE_QUALIFIED_NAME_INDEX_SQL: &str = r#"
     CREATE INDEX IF NOT EXISTS idx_symbols_qualified_name
         ON symbols(qualified_name) WHERE qualified_name IS NOT NULL
 "#;
+/// Symbols by fully qualified name in any letter case: PHP class names are case-insensitive, and
+/// a `COLLATE NOCASE` comparison cannot seek in the BINARY index above; without this index it
+/// reads every class.
+const CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL: &str = r#"
+    CREATE INDEX IF NOT EXISTS idx_symbols_qualified_name_nocase
+        ON symbols(qualified_name COLLATE NOCASE) WHERE qualified_name IS NOT NULL
+"#;
 /// Class references by fully qualified name (PHP); PHP class names are case-insensitive.
 const CREATE_REFS_FQN_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS idx_refs_fqn ON refs(fqn COLLATE NOCASE) WHERE fqn IS NOT NULL";
@@ -4900,6 +4908,7 @@ struct OptionalIndexMigrations {
     drop_modules_name: bool,
     drop_refs_name: bool,
     rewrite_qualified_name: bool,
+    create_qualified_name_nocase: bool,
     create_symbols_file_line_end: bool,
     drop_symbols_file: bool,
 }
@@ -4910,6 +4919,7 @@ impl OptionalIndexMigrations {
             || self.drop_modules_name
             || self.drop_refs_name
             || self.rewrite_qualified_name
+            || self.create_qualified_name_nocase
             || self.create_symbols_file_line_end
             || self.drop_symbols_file
     }
@@ -4997,6 +5007,9 @@ fn inspect_open_migrations(
         drop_modules_name: index_exists(conn, "idx_modules_name")?,
         drop_refs_name: index_exists(conn, "idx_refs_name")?,
         rewrite_qualified_name: !qualified_index_current,
+        create_qualified_name_nocase: symbols_exists
+            && symbols_current
+            && !index_exists(conn, "idx_symbols_qualified_name_nocase")?,
         create_symbols_file_line_end: symbols_exists
             && symbols_current
             && !index_exists(conn, "idx_symbols_file_line_end")?,
@@ -5040,6 +5053,9 @@ fn apply_optional_index_migrations(
     if migrations.rewrite_qualified_name {
         conn.execute("DROP INDEX IF EXISTS idx_symbols_qualified_name", [])?;
         conn.execute(CREATE_QUALIFIED_NAME_INDEX_SQL, [])?;
+    }
+    if migrations.create_qualified_name_nocase {
+        conn.execute(CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL, [])?;
     }
     if migrations.create_symbols_file_line_end {
         conn.execute(CREATE_SYMBOLS_FILE_LINE_END_INDEX_SQL, [])?;
@@ -5123,6 +5139,8 @@ fn apply_open_migrations_transaction(
             .context("failed to replace idx_symbols_qualified_name")?;
         tx.execute(CREATE_QUALIFIED_NAME_INDEX_SQL, [])
             .context("failed to create idx_symbols_qualified_name")?;
+        tx.execute(CREATE_QUALIFIED_NAME_NOCASE_INDEX_SQL, [])
+            .context("failed to create idx_symbols_qualified_name_nocase")?;
         tx.execute(CREATE_SYMBOLS_FILE_LINE_END_INDEX_SQL, [])
             .context("failed to create idx_symbols_file_line_end")?;
         tx.execute(DROP_SYMBOLS_FILE_INDEX_SQL, [])
@@ -5479,6 +5497,7 @@ const REQUIRED_RESTORE_INDEXES: &[&str] = &[
     "idx_files_path",
     "idx_symbols_name",
     "idx_symbols_qualified_name",
+    "idx_symbols_qualified_name_nocase",
     "idx_symbols_kind",
     "idx_symbols_file_line_end",
     "idx_module_deps_module",
@@ -11465,6 +11484,67 @@ pub fn get_modules_index_freshness(conn: &Connection) -> Result<Option<(i64, i64
 }
 
 // ---------------------------------------------------------------------------
+// PHP classes by fully qualified name, in any letter case
+// ---------------------------------------------------------------------------
+
+/// Symbol kinds a class name can denote, as an SQL list for `kind IN`.
+pub(crate) const CLASS_KINDS: &str = "('class', 'interface', 'trait', 'enum', 'object')";
+
+/// A class, interface, trait or enum declaration; `path` is relative to `root_path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassDeclaration {
+    pub path: String,
+    pub root_path: Option<String>,
+    pub line: i64,
+    pub kind: String,
+    pub file_id: i64,
+    pub external: bool,
+}
+
+/// Declarations of the class-like `fqn`, ordered by path.
+pub fn class_declarations(conn: &Connection, fqn: &str) -> Result<Vec<ClassDeclaration>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT f.path, f.root_path, s.line, s.kind, s.file_id, f.external
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS}
+         ORDER BY f.path"
+    ))?;
+    let rows = stmt
+        .query_map(params![fqn], |row| {
+            Ok(ClassDeclaration {
+                path: row.get(0)?,
+                root_path: row.get(1)?,
+                line: row.get(2)?,
+                kind: row.get(3)?,
+                file_id: row.get(4)?,
+                external: row.get::<_, i64>(5)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Whether a class-like symbol is declared as `fqn`.
+pub fn is_declared_class(conn: &Connection, fqn: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS})"
+    ))?;
+    Ok(stmt.query_row(params![fqn], |row| row.get(0))?)
+}
+
+/// The letter cases the class-like `fqn` is declared in, as stored.
+pub fn declared_class_spellings(conn: &Connection, fqn: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT qualified_name FROM symbols
+         WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS}"
+    ))?;
+    let rows = stmt
+        .query_map(params![fqn], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
 // Files for the commands that read PHP and JS structurally
 // ---------------------------------------------------------------------------
 
@@ -11621,6 +11701,52 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         details.join("\n")
+    }
+
+    #[test]
+    fn class_lookups_in_any_letter_case_seek_in_the_nocase_index() {
+        let conn = create_test_db();
+        for sql in [
+            format!(
+                "SELECT f.path FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.kind IN {CLASS_KINDS} ORDER BY f.path"
+            ),
+            format!(
+                "SELECT EXISTS(SELECT 1 FROM symbols WHERE qualified_name = ?1 COLLATE NOCASE AND kind IN {CLASS_KINDS})"
+            ),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(["app\\user"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("idx_symbols_qualified_name_nocase (qualified_name=?)")),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn class_declarations_match_any_letter_case() {
+        let conn = create_test_db();
+        conn.execute_batch(
+            "INSERT INTO files (id, path, mtime, size) VALUES (1, 'src/User.php', 0, 0);
+             INSERT INTO symbols (file_id, name, qualified_name, kind, line)
+                 VALUES (1, 'User', 'App\\User', 'class', 4);
+             INSERT INTO symbols (file_id, name, qualified_name, kind, line)
+                 VALUES (1, 'find', 'App\\User::find', 'function', 6);",
+        )
+        .unwrap();
+        let found = class_declarations(&conn, "app\\USER").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].path.as_str(), found[0].line, found[0].kind.as_str()), ("src/User.php", 4, "class"));
+        assert!(is_declared_class(&conn, "APP\\user").unwrap());
+        assert!(!is_declared_class(&conn, "app\\user::find").unwrap());
+        assert_eq!(declared_class_spellings(&conn, "app\\user").unwrap(), ["App\\User"]);
     }
 
     #[test]
