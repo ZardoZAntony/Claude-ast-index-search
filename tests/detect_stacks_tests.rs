@@ -221,3 +221,120 @@ fn kmp_plugin_and_source_set_in_different_gradle_modules_are_not_combined() {
     assert!(!result.is_kmp, "cross-module markers must be ambiguous");
     assert!(!result.is_polyglot);
 }
+
+#[test]
+fn requirements_based_python_project_is_detected() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Typical pip-tools / pyenv project without pyproject.toml or setup.py.
+    fs::write(root.join("requirements.txt"), "mongoengine>=0.27\n").unwrap();
+    fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    fs::write(root.join(".python-version"), "3.11\n").unwrap();
+
+    let result = detect_stacks(root);
+
+    assert_eq!(kinds(&result), vec!["python"]);
+    assert_eq!(
+        result.stacks[0].markers,
+        vec!["requirements.txt".to_string(), "pytest.ini".to_string()]
+    );
+    assert!(!result.is_polyglot);
+    assert_eq!(ast_index::indexer::project_label(root), "Python");
+}
+
+#[test]
+fn pipenv_and_tox_markers_are_detected_as_python() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::write(root.join("Pipfile"), "[packages]\nrequests = \"*\"\n").unwrap();
+    fs::write(root.join("Pipfile.lock"), "{}").unwrap();
+    fs::write(root.join("tox.ini"), "[tox]\nenvlist = py311\n").unwrap();
+
+    let result = detect_stacks(root);
+
+    assert_eq!(kinds(&result), vec!["python"]);
+    assert_eq!(
+        result.stacks[0].markers,
+        vec![
+            "Pipfile".to_string(),
+            "Pipfile.lock".to_string(),
+            "tox.ini".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn pyproject_python_project_keeps_legacy_marker_order() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("requirements.txt"), "requests\n").unwrap();
+
+    let result = detect_stacks(root);
+
+    assert_eq!(kinds(&result), vec!["python"]);
+    assert_eq!(
+        result.stacks[0].markers,
+        vec!["pyproject.toml".to_string(), "requirements.txt".to_string()]
+    );
+}
+
+#[test]
+fn nested_requirements_do_not_add_python_to_another_stack() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"app\"\n").unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("docs/requirements.txt"), "mkdocs\n").unwrap();
+    fs::write(root.join("docs/tox.ini"), "[tox]\n").unwrap();
+
+    let result = detect_stacks(root);
+
+    assert_eq!(kinds(&result), vec!["android"]);
+    assert!(!result.is_polyglot);
+    assert_eq!(
+        ast_index::indexer::detect_project_type(&root.join("docs")),
+        ast_index::indexer::ProjectType::Unknown,
+        "a docs dir with only requirements.txt must not count as a sub-project"
+    );
+}
+
+#[test]
+fn python_version_pin_alone_is_not_a_python_stack() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::write(root.join("package.json"), "{\"name\": \"web\"}\n").unwrap();
+    fs::write(root.join(".python-version"), "3.11\n").unwrap();
+
+    let result = detect_stacks(root);
+
+    assert!(!kinds(&result).contains(&"python"));
+    assert!(!result.is_polyglot);
+}
+
+#[test]
+fn nested_pyproject_still_marks_a_python_stack() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    fs::create_dir_all(root.join("services/api")).unwrap();
+    fs::write(root.join("services/api/pyproject.toml"), "[project]\nname = \"api\"\n").unwrap();
+    fs::write(root.join("services/api/requirements.txt"), "fastapi\n").unwrap();
+
+    let result = detect_stacks(root);
+
+    assert_eq!(kinds(&result), vec!["python"]);
+    assert_eq!(
+        result.stacks[0].markers,
+        vec!["services/api/pyproject.toml".to_string()]
+    );
+}
