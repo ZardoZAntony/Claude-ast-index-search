@@ -135,7 +135,10 @@ ast-index stats        # есть ли индекс и что в нём
 
 Каталоги ядра и вендоров из `external:` находят `class`, `symbol`, `file`, `outline`, `hierarchy`;
 `implementations` и `impact` проходят наследование через них. `search`, `usages`, `unused-symbols`, `duplicates`
-их не включают без `--external`. Не ищите класс grep'ом по `bitrix/` или `vendor/`.
+их не включают без `--external`. Не ищите класс grep'ом по `bitrix/` или `vendor/`. А вот текст в них ast-index не
+ищет: совпадения по содержимому в `search`, `todo` и `callers <имя>` подчиняются `.gitignore`, и внешний каталог
+из `.gitignore` не читается даже с `--external`. Строку в ядре (имя события, ключ опции) ищите `rg` по каталогу
+модуля: `rg -n OnSaleOrderSaved bitrix/modules/sale`.
 
 ## JavaScript, TypeScript, Vue
 

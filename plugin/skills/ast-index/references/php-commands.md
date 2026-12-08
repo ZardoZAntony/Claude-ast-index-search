@@ -152,8 +152,10 @@ List the directories of code the project uses but does not own under `external:`
 gitignored): `bitrix/modules/main/lib`, `local/vendor/symfony`… Their classes are found by `class`/`symbol`/`file`,
 `outline` shows their methods, `hierarchy` and `implementations` follow inheritance through them (external
 subclasses are hidden with a count), `impact` and `callers 'Type::method'` show their definitions and declarations.
-Only symbols and inheritance are stored for them — `search`, `usages`, `unused-symbols`, `duplicates` and grep leave
-them out unless `--external`.
+Only symbols and inheritance are stored for them — `search`, `usages`, `unused-symbols`, `duplicates` leave them out
+unless `--external`. Their text is not searched: grep-based commands (content matches of `search`, `todo`,
+`callers <name>`) follow `.gitignore`, so a gitignored external directory stays out even with `--external`; for a
+string in the core, `rg` over the module directory (`rg -n OnSaleOrderSaved bitrix/modules/sale`).
 
 ## When to use grep instead
 

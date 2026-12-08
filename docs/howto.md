@@ -136,7 +136,10 @@ where it comes from.
 
 Core and vendor directories listed under `external:` are found by `class`, `symbol`, `file`, `outline`,
 `hierarchy`; `implementations` and `impact` follow inheritance through them. `search`, `usages`, `unused-symbols`,
-`duplicates` leave them out unless `--external`. Do not grep `bitrix/` or `vendor/` for a class.
+`duplicates` leave them out unless `--external`. Do not grep `bitrix/` or `vendor/` for a class. Their text, on the
+other hand, is not searched by ast-index: content matches of `search`, `todo` and `callers <name>` follow
+`.gitignore`, so a gitignored external directory stays out even with `--external`. For a string in the core (an
+event name, an option key) run `rg` over the module directory: `rg -n OnSaleOrderSaved bitrix/modules/sale`.
 
 ## JavaScript, TypeScript, Vue
 

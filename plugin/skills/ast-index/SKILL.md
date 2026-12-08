@@ -86,8 +86,11 @@ per short name.
 Directories listed under `external:` in `.ast-index.yaml` (framework core, vendor packages — usually gitignored) are
 indexed for their definitions: `class`, `symbol`, `file`, `outline`, `hierarchy` find them, `impact`/`callers` show
 their definitions and declarations, `implementations` follows inheritance through them. `search`, `explore`,
-`usages`, `refs`, `unused-symbols`, `duplicates` and grep-based commands leave them out; `--external` brings them
-in. `implementations` prints how many external subclasses it hid. Do not grep `bitrix/` or `vendor/` for a class:
+`usages`, `refs`, `unused-symbols`, `duplicates` leave them out; `--external` brings their symbols and usages in.
+Their text is not searched: grep-based commands (content matches of `search`, `todo`, `callers <name>`) follow
+`.gitignore`, so a gitignored external directory stays out even with `--external`. For a string in the core (an event
+name, an option key) run `rg` over the module directory: `rg -n OnSaleOrderSaved bitrix/modules/sale`.
+`implementations` prints how many external subclasses it hid. Do not grep `bitrix/` or `vendor/` for a class:
 `ast-index class <Name>` gives the file, `outline` its methods with lines. In a linked git worktree they may be
 read from the main worktree: such paths are absolute — open them as printed.
 
